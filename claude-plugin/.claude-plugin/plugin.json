@@ -1,0 +1,9 @@
+{
+  "name": "yani-engine",
+  "version": "1.0.0",
+  "description": "Deterministic containment harness and atomic execution skills for AI coding agents.",
+  "author": {
+    "name": "Emmanuel",
+    "url": "https://github.com/emmanuelol"
+  }
+}

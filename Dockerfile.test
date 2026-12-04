@@ -1,0 +1,40 @@
+# yani-engine:test — CI-parity test & multi-host validation image
+# Keeps sandbox Dockerfile (yani-base:latest) untouched.
+FROM python:3.11-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# System deps: git + Node.js 20 LTS (CI parity + MCP + Claude CLI)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    gnupg \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Claude Code CLI isolated inside test container (host stays clean)
+RUN npm install -g @anthropic-ai/claude-code \
+    && npm cache clean --force
+
+# uv package manager
+RUN pip install --no-cache-dir uv
+
+# Stage package metadata outside /workspace so bind-mount never clobbers editable install
+WORKDIR /opt/yani-pkg
+COPY pyproject.toml README.md ./
+COPY yani_engine/ ./yani_engine/
+RUN uv pip install --system --no-cache -e "/opt/yani-pkg[test]"
+
+# gitleaks:allow
+ENV GEMINI_API_KEY="mock_key_for_testing" \
+    AGY_MODEL="gemini-3.6-flash" \
+    PYTHONPATH="/workspace" \
+    GIT_AUTHOR_NAME="yani-test" \
+    GIT_AUTHOR_EMAIL="test@yani.local" \
+    GIT_COMMITTER_NAME="yani-test" \
+    GIT_COMMITTER_EMAIL="test@yani.local"
+
+WORKDIR /workspace
+CMD ["pytest", "-q"]

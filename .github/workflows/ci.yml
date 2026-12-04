@@ -10,40 +10,56 @@ concurrency:
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 jobs:
   test:
-    name: Run Automated Tests
+    name: Run Automated Tests & Multi-Host Validation
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-      
-      - name: Setup Node.js (For MCP Servers)
+
+      - name: Setup Node.js (For MCP Servers & Host CLIs)
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          
+
+      - name: Install Host Validation CLIs
+        run: |
+          npm install -g @anthropic-ai/claude-code @google/gemini-cli
+
       - name: Install uv
         uses: astral-sh/setup-uv@v3
         with:
           version: "latest"
-          
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          
+
       - name: Install Dependencies
         run: |
           uv venv .venv
           source .venv/bin/activate
           uv pip install -r requirements.txt
-          
+
+      - name: Verify Dependency Parity & Claude Bundle
+        run: |
+          source .venv/bin/activate
+          python scripts/check_deps_parity.py
+          python scripts/build_claude_bundle.py --check
+
+      - name: Validate Multi-Host Manifests (Gemini & Dual Claude Strict)
+        run: |
+          gemini extensions validate .
+          claude plugin validate . --strict
+          claude plugin validate ./claude-plugin --strict
+
       - name: Run Pytest Suite
         env:
           GEMINI_API_KEY: "mock_key_for_testing"
@@ -60,7 +76,7 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-        
+
       - name: Create Clean Release Tag
         uses: actions/github-script@v7
         with:
@@ -68,7 +84,7 @@ jobs:
             const date = new Date().toISOString().split('T')[0];
             const shortSha = context.sha.substring(0, 7);
             const tagName = `release-${date}-run${context.runNumber}`;
-            
+
             // 1. Create the lightweight tag ref
             await github.rest.git.createRef({
               owner: context.repo.owner,
@@ -76,7 +92,7 @@ jobs:
               ref: `refs/tags/${tagName}`,
               sha: context.sha
             });
-            
+
             // 2. Publish a rich GitHub Release
             await github.rest.repos.createRelease({
               owner: context.repo.owner,

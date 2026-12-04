@@ -77,23 +77,45 @@ class AgentRunner:
                     return res
                 except Exception as e:
                     error_str = str(e)
-                    # FIX: Added "500", "INTERNAL", and "503" to the retry conditions
+                    error_lower = error_str.lower()
+                    status_code = getattr(e, "status_code", None)
+                    # Retry on Gemini + Anthropic transient errors (429, 500, 502, 503, 529 / overloaded)
                     if (
-                        "429" in error_str
+                        status_code in (429, 500, 502, 503, 529)
+                        or "429" in error_str
                         or "RESOURCE_EXHAUSTED" in error_str
                         or "Quota exceeded" in error_str
+                        or "rate_limit" in error_lower
                         or "500" in error_str
                         or "INTERNAL" in error_str
                         or "503" in error_str
+                        or "529" in error_str
+                        or "overloaded" in error_lower
                     ):
                         if attempt == max_retries - 1:
                             record_llm_latency(model_name, time.time() - start_t, status="error")
                             raise
-                        match = re.search(r"retry in (\d+)s", error_str)
-                        if match:
-                            delay = int(match.group(1)) + random.uniform(2, 5)
+                        retry_after_val = None
+                        resp_obj = getattr(e, "response", None)
+                        headers = getattr(resp_obj, "headers", None)
+                        if headers and hasattr(headers, "get"):
+                            ra_hdr = headers.get("retry-after") or headers.get("Retry-After")
+                            if ra_hdr is not None:
+                                try:
+                                    retry_after_val = float(ra_hdr)
+                                except (TypeError, ValueError):
+                                    retry_after_val = None
+
+                        if retry_after_val is not None:
+                            delay = retry_after_val + random.uniform(1, 3)
                         else:
-                            delay = base_delay * (1.5 ** attempt) + random.uniform(0, 5)
+                            match = re.search(r"retry[- ]after[:\s]+(\d+(?:\.\d+)?)", error_str, re.IGNORECASE)
+                            if not match:
+                                match = re.search(r"retry in (\d+(?:\.\d+)?)s", error_str, re.IGNORECASE)
+                            if match:
+                                delay = float(match.group(1)) + random.uniform(2, 5)
+                            else:
+                                delay = base_delay * (1.5 ** attempt) + random.uniform(0, 5)
                         if total_elapsed + delay > max_total_wait:
                             record_llm_latency(model_name, time.time() - start_t, status="timeout")
                             raise RuntimeError(
@@ -114,7 +136,19 @@ class AgentRunner:
     def _record_tokens(self, response, fallback_payload):
         o = self._o
         model_name = getattr(o, "model", "unknown")
-        if hasattr(response, "usage_metadata") and response.usage_metadata:
+        usage = getattr(response, "usage", None)
+        if usage is not None and (
+            hasattr(usage, "input_tokens") or hasattr(usage, "output_tokens")
+        ):
+            in_tok = getattr(usage, "input_tokens", 0) or 0
+            cache_create = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+            out_tok = getattr(usage, "output_tokens", 0) or 0
+            prompt_tokens = in_tok + cache_create + cache_read
+            total_tokens = prompt_tokens + out_tok
+            o.budget_manager.add_tokens(total_tokens if isinstance(total_tokens, int) else 0)
+            record_token_metric(model_name, prompt_tokens, out_tok, total_tokens)
+        elif hasattr(response, "usage_metadata") and response.usage_metadata:
             prompt_tokens = getattr(response.usage_metadata, "prompt_token_count", 0) or 0
             cand_tokens = getattr(response.usage_metadata, "candidates_token_count", 0) or 0
             token_count = getattr(response.usage_metadata, "total_token_count", 0) or 0

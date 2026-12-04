@@ -1,0 +1,36 @@
+{
+  "name": "yani-engine",
+  "version": "1.0.0",
+  "description": "Deterministic containment harness and atomic execution skills for AI coding agents.",
+  "contextFileName": "SYSTEM_INSTRUCTIONS.md",
+  "mcpServers": {
+    "context7": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@upstash/context7-mcp"
+      ]
+    },
+    "codegraph": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "--package=@colbymchenry/codegraph",
+        "codegraph",
+        "serve",
+        "--mcp"
+      ]
+    }
+  },
+  "excludeTools": [
+    "run_shell_command(rm -rf /)"
+  ],
+  "settings": [
+    {
+      "name": "Yani Enforcement",
+      "description": "Hook enforcement mode for plan.json and diff gates (block, warn, off).",
+      "envVar": "YANI_ENFORCEMENT",
+      "sensitive": false
+    }
+  ]
+}

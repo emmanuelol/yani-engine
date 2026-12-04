@@ -207,10 +207,14 @@ Success Criteria: {success_criteria}
 4. Terminate your turn with a brief summary of your decision.
 """
 
-        model_name = getattr(orchestrator, "model", "gemini-3.1-pro-preview")
+        from yani_engine.core.config import config
+
+        model_name = getattr(orchestrator, "model", None) or config.model_heavy
+        sys_inst = await orchestrator.prompt_builder._get_system_instructions("audit")
         chat_session = await orchestrator.provider.create_chat_session(
             model_name=model_name,
             tools=orchestrator._get_tools_for_command("audit"),
+            system_instruction=sys_inst,
         )
 
         with console.status(f"[cyan]LLM Evaluator analyzing {t_id}...[/cyan]", spinner="dots") as status:

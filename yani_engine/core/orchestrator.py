@@ -176,9 +176,11 @@ class LLMOrchestrator:
             print("Graceful Shutdown Sequence Complete. State preserved in memory.md.")
 
     async def run(self, command: str, args: list):
-        if command in ["iterate", "audit", "start"] and not getattr(config, "model_overridden", False):
+        if getattr(config, "model_overridden", False) and getattr(config, "model", None):
+            self.model = config.model
+        elif command in ["iterate", "audit", "start"]:
             self.model = config.model_heavy
-        elif not getattr(config, "model_overridden", False):
+        else:
             self.model = config.model_fast
         print(f"yani-engine running command: {command}")
 

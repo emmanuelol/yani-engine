@@ -2,7 +2,7 @@
 
 **The Production-Grade Safety Harness for Autonomous AI Coding Agents.**
 
-[![Tests](https://img.shields.io/badge/tests-65%20passed-success.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-108%20passed-success.svg)](tests/)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)](pyproject.toml)
 [![Sandbox](https://img.shields.io/badge/sandbox-Zero--Trust%20Docker-orange.svg)](Dockerfile)
 [![Observability](https://img.shields.io/badge/telemetry-OpenTelemetry%20%7C%20OTLP-purple.svg)](yani_engine/core/telemetry.py)
@@ -37,9 +37,9 @@ Autonomous AI coding agents fail not from lack of capability, but from lack of *
 
 ## 🚀 60-Second Quickstart
 
-`yani-engine` can be run **Standalone via CLI** or as a **Native Plugin** for Antigravity (`agy`).
+`yani-engine` runs **Standalone via CLI** or natively across **3 AI coding hosts**: **Antigravity (`agy`)**, **Gemini CLI**, and **Claude Code** (via isolated Ruta B bundle).
 
-### 1. Standalone CLI (Recommended for Direct Usage)
+### 1. Standalone CLI (Gemini, Anthropic Claude, or Local Ollama/vLLM)
 
 ```bash
 # Clone & install in isolated virtual environment
@@ -51,22 +51,34 @@ uv pip install -e .
 # Build the Zero-Trust Sandbox Base Image
 docker build -t yani-base:latest .
 
-# Configure API Key
+# Configure API Key (Gemini OR Anthropic)
 export GEMINI_API_KEY="your-gemini-api-key"
+# Or use Anthropic Claude:
+export YANI_PROVIDER="anthropic"
+export ANTHROPIC_API_KEY="your-anthropic-api-key"
 
 # Run your first safe refactor
 yani start "Refactor auth middleware to validate JWT expiry"
 yani execute
 ```
 
-### 2. Antigravity Client Plugin (`agy`)
+### 2. Multi-Host Installer (`agy`, Gemini CLI, Claude Code, Docker Test)
 
 ```bash
-# Automated global installer
-./install.sh
+# Antigravity (agy) global plugin (default)
+./install.sh --agy
 
-# Or link directly into agy
-agy plugin install ./
+# Gemini CLI Extension (manifests, hooks, policies, skills, agnes subagent)
+./install.sh --gemini-extension
+
+# Gemini CLI portable skills only (no global hooks/MCPs)
+./install.sh --gemini-skill-only
+
+# Claude Code isolated Ruta B plugin bundle (zero symlinks)
+./install.sh --claude-plugin
+
+# Full containerized test & multi-host validation suite (Dockerfile.test)
+./install.sh --docker-test
 ```
 
 ---
@@ -110,7 +122,8 @@ flowchart LR
 Senior engineering leadership is defined by conscious tradeoffs:
 
 * **[ADR-001: Markdown AST DOM (`memory.md`) Over SQLite](docs/adrs/ADR-001-memory-md-over-sqlite.md)**: We deliberately chose a Markdown AST DOM (`markdown-it-py`) over an embedded SQLite database. This guarantees human-readability, git-trackability of all agent decisions, and zero external DB dependencies, while mitigating concurrency risks via `MultiLoopAsyncLock` and atomic disk flushes.
-* **Vendor Tiering (Brain vs Hands)**: Heavy architectural refactors (`large` effort) route to cloud models (Gemini Pro), while small file audits route to local models (Ollama/vLLM) to conserve budget.
+* **[ADR-002: Multi-Host Extension & Hook Contracts (Ruta B)](docs/adrs/ADR-002-multi-host-contracts.md)**: Empirically validated 3-host topology (`agy` + Gemini CLI + Claude Code) using an isolated real-copy `claude-plugin/` bundle (zero symlinks) built and checked deterministically via `scripts/build_claude_bundle.py`, with a stdlib-only `hook_bridge.py` enforcing `plan.json` and diff gates.
+* **Vendor Tiering (Brain vs Hands)**: Heavy architectural refactors (`large` effort) route to cloud models (Gemini Pro or Anthropic Claude Sonnet via `YANI_PROVIDER=anthropic`), while small tasks route to fast/local models (Gemini Flash, Claude Haiku, or Ollama/vLLM) to conserve budget.
 * **[ROADMAP.md](ROADMAP.md)**: Detailed phase milestones spanning local containment, enterprise OTel visualizers, and distributed multi-agent mesh.
 
 ---
@@ -150,6 +163,7 @@ graph TD
     ORC -->|"Provider Interface"| LLM["yani_engine/core/llm_provider.py"]
     
     LLM --> Gemini["GeminiProvider"]
+    LLM --> Anthropic["AnthropicProvider"]
     LLM --> Local["LocalProvider (Ollama/vLLM)"]
     LLM --> Agy["AntigravityProvider"]
 ```

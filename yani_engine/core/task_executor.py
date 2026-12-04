@@ -150,7 +150,11 @@ class TaskExecutor:
 
         active_provider = list(o.providers.values())[0]
 
-        if effort in ["medium", "large"] or getattr(o, "model", config.model_fast) == config.model_heavy:
+        if getattr(config, "model_overridden", False) and getattr(config, "model", None):
+            target_model = config.model
+            active_provider = o.providers.get("cloud", list(o.providers.values())[0])
+            print(f"[Override] Task {task_id} ({effort} effort) -> Routing to {target_model}")
+        elif effort in ["medium", "large"] or getattr(o, "model", config.model_fast) == config.model_heavy:
             target_model = config.model_heavy
             active_provider = o.providers.get("cloud", list(o.providers.values())[0])
             print(f"[Heavy Tier] Task {task_id} ({effort} effort) -> Routing to {target_model}")
@@ -161,11 +165,12 @@ class TaskExecutor:
             )
             print(f"[Fast Tier] Task {task_id} ({effort} effort) -> Routing to {target_model}")
 
+        system_instructions = await o.prompt_builder._get_system_instructions(command="execute", task_id=task_id)
         chat_session = await active_provider.create_chat_session(
             model_name=target_model,
             tools=o._get_tools_for_command("execute"),
+            system_instruction=system_instructions,
         )
-        system_instructions = await o.prompt_builder._get_system_instructions(command="execute", task_id=task_id)
 
         # ------------------------------------------------------------------
         # 6. Assemble prompt payload with CodeGraph/checkpoint protocols
@@ -196,9 +201,7 @@ class TaskExecutor:
 2. Skip codegraph_impact logging.
 3. Focus strictly on executing the code modification safely."""
 
-        prompt_payload = f"""{system_instructions}
-
-{cg_injection}
+        prompt_payload = f"""{cg_injection}
 
 # CHECKPOINT PROTOCOL
 {cp_protocol}
