@@ -70,6 +70,15 @@ def main() -> int:
 
         diff_output = run(["git", "diff", "--name-only", f"{base_branch}...HEAD"])
         actual_files = {f for f in diff_output.splitlines() if f}
+        actual_files |= {f for f in run(["git", "diff", "--name-only", "HEAD"]).splitlines() if f}
+        st = run(["git", "status", "--porcelain", "-uall"])
+        for line in st.splitlines():
+            if len(line) > 3:
+                p = line[3:].strip().strip('"')
+                if " -> " in p:
+                    p = p.split(" -> ", 1)[1].strip().strip('"')
+                if p:
+                    actual_files.add(p)
     except Exception as e:
         print(json.dumps({"valid": False, "error": str(e)}))
         return 1
