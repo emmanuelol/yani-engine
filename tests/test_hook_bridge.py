@@ -204,6 +204,8 @@ def test_hook_bridge_bootstrap_and_plan_write_gates(tmp_path, host):
         ("echo `id`", False),
         ("git status\ntouch pwn.py", False),
         ("cat <(ls)", False),
+        ("cat < /etc/passwd", False),
+        ("ls &", False),
         ("python3 -c 'open(\"x\",\"w\").write(\"1\")'", False),
         ("touch src/a.py", False),
     ],
@@ -449,3 +451,43 @@ def test_hook_bridge_malformed_stdin_and_concurrent_pre_compact(tmp_path):
     assert data["files_touched"] == ["a.py"]
     leftovers = list((tmp_path / ".yani").glob("*.tmp*"))
     assert leftovers == []
+
+
+def test_hook_bridge_warn_logs_on_crash_and_tomllib_none_fallback(tmp_path, monkeypatch):
+    import importlib.util
+    import io
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
+    (tmp_path / ".yani" / "config.toml").write_text('enforcement = "warn"\n', encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location("hook_bridge_mod_f3", HOOK_BRIDGE)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    # 1. warn mode logs [WARN] to stderr on internal crash and returns allow
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("warn_boom")
+
+    monkeypatch.setenv("YANI_ENFORCEMENT", "warn")
+    monkeypatch.setattr(mod, "_handle_post_turn", boom)
+    monkeypatch.setattr(sys, "argv", ["hook_bridge.py", "--host", "gemini", "--event", "post_turn"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(tmp_path)})))
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+    monkeypatch.setattr(sys, "stderr", stderr_buf)
+
+    rc = mod.main()
+    assert rc == 0
+    assert json.loads(stdout_buf.getvalue())["decision"] == "allow"
+    assert "[WARN] hook_bridge internal error: warn_boom" in stderr_buf.getvalue()
+
+    # 2. tomllib=None (Python 3.10 fallback) degrades gracefully to "block" without crashing
+    monkeypatch.delenv("YANI_ENFORCEMENT", raising=False)
+    monkeypatch.setattr(mod, "tomllib", None)
+    stderr_buf2 = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr_buf2)
+    assert mod._resolve_enforcement(tmp_path) == "block"
+    assert "tomllib unavailable" in stderr_buf2.getvalue()

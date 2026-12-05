@@ -44,6 +44,8 @@ FORBIDDEN_COMPOUND_TOKENS = (
     "|",
     ">>",
     ">",
+    "<",
+    "&",
     "$(",
     "`",
     "<(",
@@ -599,6 +601,8 @@ def main() -> int:
         traceback.print_exc(file=sys.stderr)
         if enforcement == "block":
             return _deny_or_warn(args.host, enforcement, f"hook_bridge internal error: {exc}")
+        if enforcement == "warn":
+            print(f"[WARN] hook_bridge internal error: {exc}", file=sys.stderr)
         return _allow(args.host)
 
 

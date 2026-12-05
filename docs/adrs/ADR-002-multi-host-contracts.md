@@ -80,7 +80,7 @@ To evolve additively into a 3-host repository (`agy` + Gemini CLI + Claude Code)
 3. **Hook Bridge Contract (`skills/yani-skill/scripts/hook_bridge.py`):**
    - Stdlib-only (`tomllib` with Python 3.10 fallback, `shlex`, `json`, `subprocess`, `pathlib`, `argparse`), explicit `--host gemini|claude` and `--event ...`.
    - Workspace resolved strictly from `payload["cwd"]`; non-yani workspaces (no `.yani`, `memory.md`, or `plan.json` marker) immediately `allow` without blocking unrelated repositories.
-   - `YANI_ENFORCEMENT` resolved from env then `.yani/config.toml` (default `block`). Under `block`, unexpected internal exceptions and git subprocess timeouts (`timeout=8`s) fail-closed (`deny` / exit `2`).
+   - `YANI_ENFORCEMENT` resolved from env then `.yani/config.toml` (default `block`). Under `block`, unexpected internal exceptions and git subprocess timeouts (`timeout=8`s) fail-closed (`deny` / exit `2`); under `warn`, internal exceptions emit `[WARN]` to stderr before allowing. Pre-plan recon shell guard rejects compound/redirection tokens (`;`, `&&`, `||`, `|`, `>`, `>>`, `<`, `&`, `$(`, `` ` ``, `<(`, `>(`).
    - Gemini outputs pure JSON on `stdout` (`exit 0` with `{"decision": "deny", "reason": "..."}` on block); Claude exits `2` with reason on `stderr`. All diagnostics go to `stderr`.
    - `post_turn` checks `payload.get("stop_hook_active")` first, audits working tree + untracked `??` directly against `plan["tasks"][*]["files_touched"]`, allows bootstrap-only Phase 2 pauses, and never runs `verify_evidence.py`/`cochange.py`.
    - `pre_compact` writes `.yani/last_compact_snapshot.json` atomically via `tempfile` + `os.replace` only when yani markers exist.
