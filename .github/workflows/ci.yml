@@ -48,10 +48,11 @@ jobs:
           source .venv/bin/activate
           uv pip install -r requirements.txt
 
-      - name: Verify Dependency Parity & Claude Bundle
+      - name: Verify Dependency Parity, Frontmatter & Claude Bundle
         run: |
           source .venv/bin/activate
           python scripts/check_deps_parity.py
+          python scripts/lint_frontmatter.py
           python scripts/build_claude_bundle.py --check
 
       - name: Validate Multi-Host Manifests (Gemini & Dual Claude Strict)
@@ -67,6 +68,26 @@ jobs:
         run: |
           source .venv/bin/activate
           pytest tests/ -v
+
+  docker-test:
+    name: Build & Validate Dockerfile.test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Build yani-engine:test Image
+        run: docker build -f Dockerfile.test -t yani-engine:test .
+
+      - name: Run Suite Inside yani-engine:test
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test python3 /workspace/scripts/check_deps_parity.py
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test python3 /workspace/scripts/lint_frontmatter.py
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test python3 /workspace/scripts/build_claude_bundle.py --check
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test claude plugin validate /workspace --strict
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test claude plugin validate /workspace/claude-plugin --strict
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest -q
 
   release:
     name: Create GitHub Release

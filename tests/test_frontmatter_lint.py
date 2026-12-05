@@ -1,0 +1,20 @@
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LINT_SCRIPT = REPO_ROOT / "scripts" / "lint_frontmatter.py"
+
+
+def test_lint_frontmatter_passes_on_repo():
+    assert LINT_SCRIPT.is_file()
+    res = subprocess.run([sys.executable, str(LINT_SCRIPT)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_lint_frontmatter_rejects_broken_yaml(tmp_path):
+    bad = tmp_path / "SKILL.md"
+    bad.write_text("---\nname: [unclosed\n---\nbody\n", encoding="utf-8")
+    res = subprocess.run([sys.executable, str(LINT_SCRIPT), str(bad)], capture_output=True, text=True)
+    assert res.returncode == 1
+    assert "YAML" in res.stdout or "YAML" in res.stderr

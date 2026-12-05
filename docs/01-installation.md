@@ -32,14 +32,21 @@ agy plugin install ./
 
 This registers yani-engine globally in your `agy` client, seamlessly integrating its skills, slash commands, and sub-agents.
 
-### 3. Model Configuration & BYOK
+### 3. Model Configuration, Keyless Claude Plugin & BYOK
 
-yani-engine uses `pydantic-settings` to inject configurations via `.env` files or system environment variables. You must provide an API key for the cloud provider, unless running inside the native `agy` client (which automatically passes down account credits via the `AntigravityProvider`).
+**Keyless Claude Code Plugin (Primary Distribution):** When using `yani-engine` as a Claude Code plugin (`/plugin marketplace add emmanuelol/yani-engine` then `/plugin install yani-engine@yani-engine-marketplace`), **no `ANTHROPIC_API_KEY` is required**—Claude Code uses your active session login/subscription while `yani-engine` enforces deterministic hooks (`YANI_ENFORCEMENT=block|warn|off`, default `block`), skills, MCP tools, and the `agnes` subagent.
+
+**Standalone Python Engine (Optional BYOK):** Only needed if you run `yani start`/`yani execute` directly. `yani-engine` uses `pydantic-settings` to inject configurations via `.env` files or system environment variables. You must provide an API key for your chosen cloud provider (`YANI_PROVIDER="gemini"` or `YANI_PROVIDER="anthropic"`), unless running inside the native `agy` client (which automatically passes down account credits via the `AntigravityProvider`).
 
 ```bash
 export GOOGLE_API_KEY="your-api-key-here"
 # or
 export GEMINI_API_KEY="your-api-key-here"
+# or for Anthropic standalone engine:
+export YANI_PROVIDER="anthropic"
+export ANTHROPIC_API_KEY="your-anthropic-api-key"
+# optional hook enforcement mode (block | warn | off):
+export YANI_ENFORCEMENT="block"
 ```
 
 You can define overrides either via the `.env` file or CLI flags:
