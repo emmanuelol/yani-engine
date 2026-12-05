@@ -42,6 +42,12 @@ def lint_files(paths: list[Path]) -> list[str]:
             val = data.get(key)
             if not isinstance(val, str) or not val.strip():
                 errors.append(f"{path}: missing non-empty '{key}' in frontmatter")
+        if path.name == "SKILL.md" and isinstance(data.get("name"), str):
+            skill_name = data["name"].strip()
+            if skill_name and skill_name != path.parent.name:
+                errors.append(
+                    f"{path}: frontmatter 'name' ({skill_name!r}) must match directory ({path.parent.name!r})"
+                )
     return errors
 
 

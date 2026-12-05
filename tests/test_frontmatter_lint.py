@@ -18,3 +18,13 @@ def test_lint_frontmatter_rejects_broken_yaml(tmp_path):
     res = subprocess.run([sys.executable, str(LINT_SCRIPT), str(bad)], capture_output=True, text=True)
     assert res.returncode == 1
     assert "YAML" in res.stdout or "YAML" in res.stderr
+
+
+def test_lint_frontmatter_rejects_skill_name_dir_mismatch(tmp_path):
+    skill_dir = tmp_path / "my-skill"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: other-name\ndescription: valid desc\n---\nbody\n", encoding="utf-8")
+    res = subprocess.run([sys.executable, str(LINT_SCRIPT), str(skill_md)], capture_output=True, text=True)
+    assert res.returncode == 1
+    assert "must match directory" in res.stdout or "must match directory" in res.stderr

@@ -91,7 +91,7 @@ jobs:
 
   release:
     name: Create GitHub Release
-    needs: test
+    needs: [test, docker-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
