@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 import inspect
 import json
+import os
 import types
 import typing
 from typing import Any, Dict, List
@@ -245,6 +246,12 @@ class GeminiProvider(AbstractLLMProvider):
                 return new_session, True
         return session, False
 
+    async def aclose(self):
+        aio = getattr(self.client, "aio", None)
+        close_fn = getattr(aio, "aclose", None)
+        if callable(close_fn):
+            await close_fn()
+
 
 class AnthropicUsageCompat:
     """Bridges Anthropic usage fields to usage_metadata attributes for cross-provider callers."""
@@ -327,9 +334,16 @@ def _serialize_anthropic_block(block: Any) -> dict | None:
 class AnthropicProvider(AbstractLLMProvider):
     """Native Anthropic Messages API provider with prompt caching and assistant-boundary pruning."""
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, max_tokens: int | None = None):
         from anthropic import AsyncAnthropic
 
+        if max_tokens is None:
+            raw_env = os.environ.get("YANI_MAX_TOKENS", "").strip()
+            if raw_env.isdigit() and int(raw_env) > 0:
+                max_tokens = int(raw_env)
+            else:
+                max_tokens = 8192
+        self.max_tokens = max_tokens
         self.client = AsyncAnthropic(api_key=api_key, max_retries=0, timeout=120.0)
 
     async def create_chat_session(
@@ -369,7 +383,7 @@ class AnthropicProvider(AbstractLLMProvider):
             "_history": [],
             "tools": anthropic_tools,
             "system": system_blocks,
-            "max_tokens": 8192,
+            "max_tokens": self.max_tokens,
         }
 
     async def send_message(self, session: Any, payload: str | List[Any]) -> AnthropicResponse:

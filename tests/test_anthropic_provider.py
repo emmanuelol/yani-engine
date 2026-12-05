@@ -279,3 +279,25 @@ async def test_anthropic_send_message_guards_empty_assistant_blocks():
     assert len(session["_history"]) == 2
     assert session["_history"][1]["role"] == "assistant"
     assert len(session["_history"][1]["content"]) >= 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_max_tokens_configurable_and_gemini_aclose(monkeypatch):
+    from yani_engine.core.llm_provider import GeminiProvider
+
+    with patch("anthropic.AsyncAnthropic"):
+        p_explicit = AnthropicProvider(api_key="sk-ant-test", max_tokens=16384)
+        s_explicit = await p_explicit.create_chat_session("claude-sonnet-4-5", [])
+        assert s_explicit["max_tokens"] == 16384
+
+        monkeypatch.setenv("YANI_MAX_TOKENS", "12000")
+        p_env = AnthropicProvider(api_key="sk-ant-test")
+        s_env = await p_env.create_chat_session("claude-sonnet-4-5", [])
+        assert s_env["max_tokens"] == 12000
+
+    fake_genai_client = MagicMock()
+    fake_genai_client.aio.aclose = AsyncMock()
+    with patch("yani_engine.core.llm_provider.genai.Client", return_value=fake_genai_client):
+        gp = GeminiProvider(api_key="gem-test")
+        await gp.aclose()
+        fake_genai_client.aio.aclose.assert_awaited_once()
