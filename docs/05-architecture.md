@@ -16,7 +16,7 @@ graph TD
     ORC -->|"Wave & Task Execution"| EXE["yani_engine/core/executor.py"]
     
     EXE -->|"Agent Loop & Backoff"| AGT["yani_engine/core/agent_loop.py"]
-    EXE -->|"Prompt Composition"| PMT["yani_engine/core/prompts.py"]
+    EXE -->|"Prompt Composition"| PMT["yani_engine/core/prompt_builder.py"]
     EXE -->|"Process-Isolated Sandbox"| SB["yani_engine/core/sandbox.py"]
     
     ORC -->|"Multi-Loop Async Mutex"| LCK["yani_engine/core/locks.py"]
@@ -27,6 +27,7 @@ graph TD
     ORC -->|"Provider Interface"| LLM["yani_engine/core/llm_provider.py"]
     
     LLM --> Gemini["GeminiProvider"]
+    LLM --> Anthropic["AnthropicProvider"]
     LLM --> Local["LocalProvider (Ollama/vLLM)"]
     LLM --> Agy["AntigravityProvider"]
 ```
@@ -43,7 +44,7 @@ flowchart TD
     B -- Large --> C["The Brain: Cloud Provider"]
     B -- Medium / Small --> D["The Hands: Local Hardware"]
     
-    C --> E["Gemini 3.1 Pro / Heavy Models"]
+    C --> E["Gemini / Anthropic Claude Heavy Models"]
     D --> F["Ollama / vLLM Local Endpoint"]
     
     C -->|"Fallback"| G["Antigravity Native Session Credits"]

@@ -2,7 +2,7 @@
 
 **The Production-Grade Safety Harness for Autonomous AI Coding Agents.**
 
-[![Tests](https://img.shields.io/badge/tests-108%20passed-success.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-120%20passed-success.svg)](tests/)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)](pyproject.toml)
 [![Sandbox](https://img.shields.io/badge/sandbox-Zero--Trust%20Docker-orange.svg)](Dockerfile)
 [![Observability](https://img.shields.io/badge/telemetry-OpenTelemetry%20%7C%20OTLP-purple.svg)](yani_engine/core/telemetry.py)
@@ -79,6 +79,15 @@ yani execute
 
 # Full containerized test & multi-host validation suite (Dockerfile.test)
 ./install.sh --docker-test
+```
+
+### 3. Claude Code Plugin (Keyless — No Python Engine or API Key Required)
+
+The isolated `claude-plugin/` bundle intentionally omits the Python engine. Without `yani` in `PATH`, proxy skills automatically fall back to their native `<skill_dir>/INSTRUCTIONS.md`, and Claude Code's own session auth/subscription drives execution under deterministic `hook_bridge.py` containment (`YANI_ENFORCEMENT=block|warn|off`, scoped to workspaces with `.yani/`, `memory.md`, or `plan.json` markers). **No `ANTHROPIC_API_KEY` is required.**
+
+```text
+/plugin marketplace add emmanuelol/yani-engine
+/plugin install yani-engine@yani-engine-marketplace
 ```
 
 ---
@@ -223,7 +232,7 @@ sequenceDiagram
 
 ## 🧪 Verification & Test Suite
 
-Run the full automated test suite (65 unit, integration, and chaos tests):
+Run the full automated test suite (120 unit, integration, and chaos tests):
 
 ```bash
 pytest tests/ -q
