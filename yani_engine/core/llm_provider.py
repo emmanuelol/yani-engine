@@ -330,7 +330,7 @@ class AnthropicProvider(AbstractLLMProvider):
     def __init__(self, api_key: str):
         from anthropic import AsyncAnthropic
 
-        self.client = AsyncAnthropic(api_key=api_key, max_retries=0)
+        self.client = AsyncAnthropic(api_key=api_key, max_retries=0, timeout=120.0)
 
     async def create_chat_session(
         self,
@@ -401,6 +401,8 @@ class AnthropicProvider(AbstractLLMProvider):
             b for b in (_serialize_anthropic_block(blk) for blk in (getattr(raw_response, "content", None) or []))
             if b is not None
         ]
+        if not assistant_blocks:
+            assistant_blocks = [{"type": "text", "text": "(empty response)"}]
         candidate_history.append({"role": "assistant", "content": assistant_blocks})
         session["_history"] = candidate_history
 

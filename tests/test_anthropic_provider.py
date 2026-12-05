@@ -18,7 +18,7 @@ from yani_engine.core.state import register_task_batch, write_file_with_review
 def test_anthropic_provider_initializes_with_max_retries_zero():
     with patch("anthropic.AsyncAnthropic") as mock_cls:
         AnthropicProvider(api_key="sk-ant-test")
-        mock_cls.assert_called_once_with(api_key="sk-ant-test", max_retries=0)
+        mock_cls.assert_called_once_with(api_key="sk-ant-test", max_retries=0, timeout=120.0)
 
 
 def test_anthropic_tool_schema_conversion_skips_kwargs_and_types_list_dict():
@@ -259,3 +259,23 @@ async def test_all_four_create_chat_session_callers_pass_system_instruction(tmp_
     o4 = _make_orch()
     await handle_audit(o4, [])
     assert o4.provider.create_chat_session.await_args.kwargs["system_instruction"] == "SYS_INST_TOKEN"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_send_message_guards_empty_assistant_blocks():
+    fake_client = MagicMock()
+    fake_raw = SimpleNamespace(
+        content=[],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=10, cache_creation_input_tokens=0, cache_read_input_tokens=0, output_tokens=0),
+    )
+    fake_client.messages.create = AsyncMock(return_value=fake_raw)
+
+    with patch("anthropic.AsyncAnthropic", return_value=fake_client):
+        provider = AnthropicProvider(api_key="sk-ant-test")
+        session = await provider.create_chat_session("claude-sonnet-4-5", [])
+        await provider.send_message(session, "ping")
+
+    assert len(session["_history"]) == 2
+    assert session["_history"][1]["role"] == "assistant"
+    assert len(session["_history"][1]["content"]) >= 1
