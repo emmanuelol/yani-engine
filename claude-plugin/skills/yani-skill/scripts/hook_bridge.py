@@ -15,9 +15,14 @@ import re
 import shlex
 import subprocess
 import sys
-import tomllib
+import tempfile
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None
 
 WRITE_TOOLS = {
     "write_file",
@@ -108,6 +113,12 @@ def _resolve_enforcement(cwd: Path) -> str:
 
     cfg_path = cwd / ".yani" / "config.toml"
     if cfg_path.is_file():
+        if tomllib is None:
+            print(
+                f"[hook_bridge] tomllib unavailable (Python <3.11); skipping {cfg_path}",
+                file=sys.stderr,
+            )
+            return "block"
         try:
             data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
             raw = data.get("enforcement")
@@ -151,6 +162,10 @@ def _deny_or_warn(host: str, enforcement: str, reason: str) -> int:
         return 0
     print(reason, file=sys.stderr)
     return 2
+
+
+def _is_yani_project(cwd: Path) -> bool:
+    return any((cwd / m).exists() for m in (".yani", "memory.md", "plan.json"))
 
 
 def _is_bootstrap_path(rel_posix: str) -> bool:
@@ -312,6 +327,7 @@ def _git_dirty_files(cwd: Path) -> set[str] | None:
         ["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
         capture_output=True,
         text=True,
+        timeout=8,
     )
     if check.returncode != 0:
         return None
@@ -321,6 +337,7 @@ def _git_dirty_files(cwd: Path) -> set[str] | None:
         ["git", "-C", str(cwd), "status", "--porcelain", "-uall"],
         capture_output=True,
         text=True,
+        timeout=8,
     )
     if st.returncode == 0:
         for line in st.stdout.splitlines():
@@ -341,6 +358,7 @@ def _git_dirty_files(cwd: Path) -> set[str] | None:
         ["git", "-C", str(cwd), "diff", "--name-only", "HEAD"],
         capture_output=True,
         text=True,
+        timeout=8,
     )
     if diff.returncode == 0:
         for line in diff.stdout.splitlines():
@@ -510,15 +528,29 @@ def _handle_pre_compact(host: str, cwd: Path) -> int:
             ok, allowed_files, _ = _load_plan_allowed_files(cwd)
             snapshot["plan_valid"] = ok
             snapshot["files_touched"] = sorted(allowed_files)
+        tmp_path: Path | None = None
         try:
             out_dir = cwd / ".yani"
             out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "last_compact_snapshot.json").write_text(
-                json.dumps(snapshot, indent=2),
+            dest = out_dir / "last_compact_snapshot.json"
+            with tempfile.NamedTemporaryFile(
+                mode="w",
                 encoding="utf-8",
-            )
+                dir=out_dir,
+                prefix=".last_compact_snapshot.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(json.dumps(snapshot, indent=2))
+            os.replace(tmp_path, dest)
             print("[hook_bridge:pre_compact] saved state snapshot", file=sys.stderr)
         except Exception as exc:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             print(f"[hook_bridge:pre_compact] snapshot write failed: {exc}", file=sys.stderr)
     return _allow(host)
 
@@ -549,18 +581,25 @@ def main() -> int:
 
     if enforcement == "off":
         return _allow(args.host)
+    if not _is_yani_project(cwd):
+        return _allow(args.host, reason="non-yani workspace: enforcement skipped")
 
-    if args.event == "session_start":
-        return _handle_session_start(args.host, cwd)
-    if args.event == "pre_edit":
-        return _handle_pre_edit(args.host, enforcement, cwd, payload)
-    if args.event == "post_edit":
-        return _handle_post_edit(args.host, cwd)
-    if args.event == "post_turn":
-        return _handle_post_turn(args.host, enforcement, cwd, payload)
-    if args.event == "pre_compact":
-        return _handle_pre_compact(args.host, cwd)
-    return _allow(args.host)
+    handlers = {
+        "session_start": lambda: _handle_session_start(args.host, cwd),
+        "pre_edit": lambda: _handle_pre_edit(args.host, enforcement, cwd, payload),
+        "post_edit": lambda: _handle_post_edit(args.host, cwd),
+        "post_turn": lambda: _handle_post_turn(args.host, enforcement, cwd, payload),
+        "pre_compact": lambda: _handle_pre_compact(args.host, cwd),
+    }
+    try:
+        return handlers[args.event]()
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        if enforcement == "block":
+            return _deny_or_warn(args.host, enforcement, f"hook_bridge internal error: {exc}")
+        return _allow(args.host)
 
 
 if __name__ == "__main__":

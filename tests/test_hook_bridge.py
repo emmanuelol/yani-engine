@@ -125,6 +125,7 @@ def test_diff_audit_detects_dev_and_supports_base_after_expect(tmp_path):
 @pytest.mark.parametrize("host", ["gemini", "claude"])
 def test_hook_bridge_bootstrap_and_plan_write_gates(tmp_path, host):
     _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
 
     # 1. Bootstrap allow without plan.json
     r_boot = _run_hook(
@@ -209,6 +210,7 @@ def test_hook_bridge_bootstrap_and_plan_write_gates(tmp_path, host):
 )
 def test_hook_bridge_pre_edit_shell_without_plan(tmp_path, cmd, should_allow):
     _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
     res = _run_hook(
         "gemini",
         "pre_edit",
@@ -222,6 +224,7 @@ def test_hook_bridge_pre_edit_shell_without_plan(tmp_path, cmd, should_allow):
 @pytest.mark.parametrize("host", ["gemini", "claude"])
 def test_hook_bridge_post_turn_guards_and_untracked_audit(tmp_path, host):
     _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
 
     # 1. stop_hook_active=True -> immediate allow even with dirty untracked file
     (tmp_path / "rogue.py").write_text("x = 1\n", encoding="utf-8")
@@ -248,7 +251,7 @@ def test_hook_bridge_post_turn_guards_and_untracked_audit(tmp_path, host):
     # 3. Bootstrap-only changes (Phase 2 pause) -> allowed
     (tmp_path / "rogue.py").unlink()
     (tmp_path / "memory.md").write_text("# mem\n", encoding="utf-8")
-    (tmp_path / ".yani").mkdir()
+    (tmp_path / ".yani").mkdir(exist_ok=True)
     (tmp_path / ".yani" / "note.txt").write_text("ok\n", encoding="utf-8")
     r_boot = _run_hook(host, "post_turn", {"cwd": str(tmp_path), "stop_hook_active": False})
     assert r_boot.returncode == 0
@@ -311,3 +314,138 @@ def test_multi_host_bundle_and_skill_invariants():
     # 3. All 11 INSTRUCTIONS.md preserved for PromptBuilder
     inst_mds = list((REPO_ROOT / "skills").glob("*/INSTRUCTIONS.md"))
     assert len(inst_mds) == 11
+
+
+# ---------------------------------------------------------------------------
+# H1, H2, H6: Non-yani gating, fail-closed crash/timeout, atomic pre_compact
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["gemini", "claude"])
+def test_hook_bridge_non_yani_workspace_allows_without_markers(tmp_path, host):
+    _init_git_repo(tmp_path)
+    (tmp_path / "dirty.py").write_text("x = 1\n", encoding="utf-8")
+
+    r_write = _run_hook(
+        host,
+        "pre_edit",
+        {"cwd": str(tmp_path), "tool_name": "Write", "tool_input": {"file_path": "src/a.py"}},
+    )
+    assert r_write.returncode == 0
+    if host == "gemini":
+        body = json.loads(r_write.stdout)
+        assert body["decision"] == "allow"
+        assert "non-yani" in body.get("reason", "")
+
+    r_bash = _run_hook(
+        host,
+        "pre_edit",
+        {"cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": "touch src/a.py"}},
+    )
+    assert r_bash.returncode == 0
+    if host == "gemini":
+        assert json.loads(r_bash.stdout)["decision"] == "allow"
+
+    r_turn = _run_hook(host, "post_turn", {"cwd": str(tmp_path), "stop_hook_active": False})
+    assert r_turn.returncode == 0
+    if host == "gemini":
+        assert json.loads(r_turn.stdout)["decision"] == "allow"
+
+
+@pytest.mark.parametrize("host", ["gemini", "claude"])
+def test_hook_bridge_fail_closed_on_internal_crash_and_timeout(tmp_path, host, monkeypatch):
+    import importlib.util
+    import io
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
+
+    spec = importlib.util.spec_from_file_location("hook_bridge_mod", HOOK_BRIDGE)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    # 1. Internal crash under block -> fail-closed (deny / exit 2)
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("boom_test")
+
+    monkeypatch.setattr(mod, "_handle_post_turn", boom)
+    monkeypatch.setattr(sys, "argv", ["hook_bridge.py", "--host", host, "--event", "post_turn"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(tmp_path)})))
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+    monkeypatch.setattr(sys, "stderr", stderr_buf)
+
+    rc = mod.main()
+    if host == "gemini":
+        assert rc == 0
+        body = json.loads(stdout_buf.getvalue())
+        assert body["decision"] == "deny"
+        assert "hook_bridge internal error" in body["reason"]
+    else:
+        assert rc == 2
+        assert "hook_bridge internal error" in stderr_buf.getvalue()
+
+    # 2. TimeoutExpired in _git_dirty_files -> propagates to wrapper -> fail-closed
+    def fake_run(*_args, **kwargs):
+        assert kwargs.get("timeout") == 8
+        raise subprocess.TimeoutExpired(cmd="git", timeout=8)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["hook_bridge.py", "--host", host, "--event", "post_edit"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(tmp_path)})))
+    (tmp_path / "plan.json").write_text(
+        json.dumps({"tasks": [{"id": "T-01", "files_touched": ["a.py"], "verification": {"command": "pytest"}}]}),
+        encoding="utf-8",
+    )
+    stdout_buf2 = io.StringIO()
+    stderr_buf2 = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout_buf2)
+    monkeypatch.setattr(sys, "stderr", stderr_buf2)
+
+    rc2 = mod.main()
+    if host == "gemini":
+        assert rc2 == 0
+        assert json.loads(stdout_buf2.getvalue())["decision"] == "deny"
+    else:
+        assert rc2 == 2
+
+
+def test_hook_bridge_malformed_stdin_and_concurrent_pre_compact(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
+
+    # Malformed stdin JSON should not crash
+    res_bad = subprocess.run(
+        [sys.executable, str(HOOK_BRIDGE), "--host", "gemini", "--event", "session_start"],
+        input="{bad-json",
+        text=True,
+        capture_output=True,
+    )
+    assert res_bad.returncode == 0
+    assert json.loads(res_bad.stdout)["decision"] == "allow"
+    assert "malformed stdin JSON" in res_bad.stderr
+
+    # Concurrent pre_compact writes must produce valid JSON with no leftover .tmp files
+    (tmp_path / "plan.json").write_text(
+        json.dumps({"tasks": [{"id": "T-01", "files_touched": ["a.py"], "verification": {"command": "pytest"}}]}),
+        encoding="utf-8",
+    )
+
+    def _run_compact(_i: int) -> subprocess.CompletedProcess:
+        return _run_hook("claude", "pre_compact", {"cwd": str(tmp_path)})
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_run_compact, range(12)))
+
+    assert all(r.returncode == 0 for r in results)
+    snap = tmp_path / ".yani" / "last_compact_snapshot.json"
+    assert snap.is_file()
+    data = json.loads(snap.read_text(encoding="utf-8"))
+    assert data["plan_valid"] is True
+    assert data["files_touched"] == ["a.py"]
+    leftovers = list((tmp_path / ".yani").glob("*.tmp*"))
+    assert leftovers == []
