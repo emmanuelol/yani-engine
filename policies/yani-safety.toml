@@ -10,7 +10,7 @@ priority = 950
 
 [[rule]]
 toolName = "run_shell_command"
-commandRegex = "^git\\s+push\\s+.*(--force|-f)(\\s|$)"
+commandRegex = '^git\s+push\s+.*(--force|-f)(\s|$)'
 decision = "deny"
 priority = 900
 

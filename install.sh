@@ -138,8 +138,9 @@ run_docker_test() {
     echo "✨ Docker test & multi-host validation passed."
 }
 
-[ "$DO_AGY" = true ] && install_agy
-[ "$DO_GEMINI_EXT" = true ] && install_gemini_extension
-[ "$DO_GEMINI_SKILLS" = true ] && install_gemini_skills_only
-[ "$DO_CLAUDE_PLUGIN" = true ] && install_claude_plugin
-[ "$DO_DOCKER_TEST" = true ] && run_docker_test
+if [ "$DO_AGY" = true ]; then install_agy; fi
+if [ "$DO_GEMINI_EXT" = true ]; then install_gemini_extension; fi
+if [ "$DO_GEMINI_SKILLS" = true ]; then install_gemini_skills_only; fi
+if [ "$DO_CLAUDE_PLUGIN" = true ]; then install_claude_plugin; fi
+if [ "$DO_DOCKER_TEST" = true ]; then run_docker_test; fi
+exit 0
