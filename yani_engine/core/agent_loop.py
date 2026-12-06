@@ -24,7 +24,9 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import random
 import re
 import sys
@@ -53,6 +55,39 @@ class AgentRunner:
     def __init__(self, orchestrator: "LLMOrchestrator") -> None:
         self._o = orchestrator
         self._log = get_logger("agent_runner")
+        self._last_retries = 0
+
+    def _emit_journal(self, event: str, data: dict, *, critical: bool = False) -> None:
+        journal = getattr(self._o, "journal", None)
+        sid = getattr(self._o, "active_session_id", None)
+        if journal is not None and sid:
+            journal.enqueue_event(sid, event, data, critical=critical)
+
+    def _record_llm_turn(self, response, active_provider, task_id: str | None) -> None:
+        model_name = getattr(self._o, "model", "unknown")
+        usage = getattr(response, "usage", None)
+        tokens = 0
+        if usage is not None:
+            tokens = (
+                (getattr(usage, "input_tokens", 0) or 0)
+                + (getattr(usage, "cache_creation_input_tokens", 0) or 0)
+                + (getattr(usage, "cache_read_input_tokens", 0) or 0)
+                + (getattr(usage, "output_tokens", 0) or 0)
+            )
+        elif hasattr(response, "usage_metadata") and response.usage_metadata:
+            tokens = getattr(response.usage_metadata, "total_token_count", 0) or 0
+        self._emit_journal(
+            "llm_turn",
+            {
+                "task_id": task_id,
+                "provider": type(active_provider).__name__,
+                "model": model_name,
+                "tokens": tokens,
+                "stop_reason": getattr(response, "stop_reason", None),
+                "retries": self._last_retries,
+            },
+            critical=False,
+        )
 
     async def _send_message_with_backoff(self, chat_session, payload, active_provider):
         max_retries = 8
@@ -69,6 +104,7 @@ class AgentRunner:
             for attempt in range(max_retries):
                 try:
                     res = await active_provider.send_message(chat_session, payload)
+                    self._last_retries = attempt
                     elapsed = time.time() - start_t
                     if span.is_recording():
                         span.set_attribute("llm.retries", attempt)
@@ -178,6 +214,7 @@ class AgentRunner:
 
         response = await self._send_message_with_backoff(chat_session, initial_payload, active_provider)
         self._record_tokens(response, initial_payload)
+        self._record_llm_turn(response, active_provider, task_id)
 
         print(f"⏱️ [NETWORK] LLM responded in {time.time() - t0:.1f}s")
         degraded_consecutive = 0  # Track consecutive degraded tool calls
@@ -277,6 +314,21 @@ class AgentRunner:
                             parts.append(
                                 active_provider.format_tool_response(tool_name, result_str, call_id)
                             )
+                            args_hash = hashlib.sha256(
+                                json.dumps(args, sort_keys=True, default=str).encode("utf-8")
+                            ).hexdigest()[:16]
+                            result_hash = hashlib.sha256(result_str.encode("utf-8", errors="replace")).hexdigest()[:16]
+                            self._emit_journal(
+                                "tool_call",
+                                {
+                                    "task_id": task_id,
+                                    "name": tool_name,
+                                    "args_hash": args_hash,
+                                    "result_hash": result_hash,
+                                    "ok": True,
+                                },
+                                critical=False,
+                            )
                         except Exception as e:
                             msg = f"Tool {tool_name} failed: {e}"
                             print(f"⚠️ [TOOL ERROR] {msg}")
@@ -294,6 +346,16 @@ class AgentRunner:
                                 tool_span.set_attribute("tool.status", "error")
                             parts.append(
                                 active_provider.format_tool_error(tool_name, safe_e, call_id)
+                            )
+                            self._emit_journal(
+                                "tool_call",
+                                {
+                                    "task_id": task_id,
+                                    "name": tool_name,
+                                    "ok": False,
+                                    "error": safe_e[:300],
+                                },
+                                critical=False,
                             )
                     else:
                         msg = f"Tool {tool_name} not found"
@@ -325,6 +387,7 @@ class AgentRunner:
                     )
 
             self._record_tokens(response, parts)
+            self._record_llm_turn(response, active_provider, task_id)
             try:
                 o.budget_manager.check_and_harvest()
             except Exception:

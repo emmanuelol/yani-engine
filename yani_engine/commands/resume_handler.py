@@ -20,9 +20,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 from typing import TYPE_CHECKING
 
 from yani_engine.core.config import config
+from yani_engine.core.journal import AsyncSessionJournal
 from yani_engine.core.state import (
     OrphanRecoveryScanner,
     TaskRegistryState,
@@ -47,6 +49,60 @@ async def handle_resume(
     from rich.prompt import Prompt
 
     await OrphanRecoveryScanner().run()
+
+    # Reconcile with durable session journal (.yani/journal/) while keeping memory.md as SSOT (ADR-001)
+    journal = getattr(orchestrator, "journal", None)
+    if journal is None and os.path.isdir(os.path.join(".yani", "journal")):
+        journal = AsyncSessionJournal(os.getcwd())
+
+    if journal is not None and os.path.isdir(os.path.join(".yani", "journal")):
+        try:
+            idx = await journal.read_index()
+            sessions = idx.get("sessions", {})
+            if sessions:
+                latest_sid, latest_entry = max(
+                    sessions.items(), key=lambda item: str(item[1].get("last_ts") or "")
+                )
+                eff_status = journal.detect_session_status(latest_entry)
+                events = await journal.read_events(latest_sid)
+                next_scope = latest_entry.get("next_scope")
+                saved_head = latest_entry.get("git_head")
+                saved_branch = latest_entry.get("branch")
+                for ev in events:
+                    d = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+                    if d.get("next_scope"):
+                        next_scope = d["next_scope"]
+                    if d.get("git_head"):
+                        saved_head = d["git_head"]
+                    if d.get("branch"):
+                        saved_branch = d["branch"]
+
+                def _live_git():
+                    h = b = None
+                    try:
+                        rh = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+                        if rh.returncode == 0:
+                            h = rh.stdout.strip() or None
+                        rb = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=5)
+                        if rb.returncode == 0:
+                            b = rb.stdout.strip() or None
+                    except Exception:
+                        pass
+                    return h, b
+
+                curr_head, curr_branch = await asyncio.to_thread(_live_git)
+                drift = []
+                if saved_branch and curr_branch and saved_branch != curr_branch:
+                    drift.append(f"branch {saved_branch} -> {curr_branch}")
+                if saved_head and curr_head and saved_head != curr_head:
+                    drift.append(f"HEAD {saved_head[:7]} -> {curr_head[:7]}")
+                print(f"[Journal] Latest session {latest_sid} ({eff_status})")
+                if next_scope:
+                    print(f"[Journal] Last handoff next_scope: {next_scope}")
+                if drift:
+                    print(f"[Journal] Git drift detected: {', '.join(drift)}")
+        except Exception as exc:
+            print(f"[Journal] Warning: failed reading session journal: {exc}")
 
     state = TaskRegistryState()
     tasks = await state.load_tasks()

@@ -1,8 +1,10 @@
-import sys
-import os
-import inspect
 import asyncio
 import hashlib
+import os
+import signal
+import socket
+import subprocess
+import sys
 from dotenv import load_dotenv
 import argparse
 import subprocess
@@ -100,9 +102,15 @@ class LLMOrchestrator:
             self.budget_manager.budget_limit = kwargs["budget_limit"]
             self.budget_manager.shutdown_threshold = int(self.budget_manager.budget_limit * (self.budget_manager.threshold_pct / 100.0))
 
-        # Sub-components: extracted execution and prompt logic
         from yani_engine.core.agent_loop import AgentRunner
+        from yani_engine.core.journal import AsyncSessionJournal
         from yani_engine.core.prompt_builder import PromptBuilder
+        self.journal = AsyncSessionJournal(
+            os.getcwd(),
+            enabled=getattr(config, "journal_enabled", True),
+            max_blob_mb=getattr(config, "journal_max_blob_mb", 50),
+        )
+        self.active_session_id: str | None = None
         self.agent_runner = AgentRunner(self)
         self.prompt_builder = PromptBuilder(self)
 
@@ -121,6 +129,7 @@ class LLMOrchestrator:
         "report":  {"read_file", "execute_bash", "update_task_registry_row"},
         "audit":   {"read_file", "read_code_block", "execute_bash", "register_task_batch", "update_task_registry_row", "codegraph_*", "context7_*"},
         "resume":  {"read_file", "execute_bash"},
+        "pause":   {"read_file", "execute_bash"},
         "update-docs": {"read_file", "execute_bash", "codegraph_*", "context7_*"}
     }
 
@@ -171,7 +180,37 @@ class LLMOrchestrator:
             
             # 3. Dispatch to the async-safe state writer
             await append_handoff_summary(summary)
-            
+
+            # 4. Persist durable handoff + pause in .yani/journal/
+            if getattr(self, "journal", None) is not None:
+                sid = getattr(self, "active_session_id", None) or "S-shutdown"
+                payload = {
+                    "host": "engine",
+                    "mode": "autonomous",
+                    "pid": os.getpid(),
+                    "hostname": socket.gethostname(),
+                    "task_id": task_id,
+                    "interrupted_tasks": interrupted_ids,
+                    "next_scope": "Resume interrupted tasks",
+                    "outcome": "interrupted-budget",
+                }
+                await self.journal.append_event(sid, "handoff", payload, critical=True)
+                await self.journal.append_event(sid, "pause", payload, critical=True)
+                await self.journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(sid, {}).update(
+                        {
+                            "session_id": sid,
+                            "status": "interrupted",
+                            "host": "engine",
+                            "mode": "autonomous",
+                            "pid": os.getpid(),
+                            "hostname": socket.gethostname(),
+                            "last_task": task_id or (interrupted_ids[0] if interrupted_ids else None),
+                            "next_scope": "Resume interrupted tasks",
+                        }
+                    )
+                )
+
             await _teardown_warm_sandbox()
             print("Graceful Shutdown Sequence Complete. State preserved in memory.md.")
 
@@ -202,15 +241,30 @@ class LLMOrchestrator:
             command = "execute"
 
         # Skip MCP initialization for commands that do not need structural code analysis or semantic search
-        if command not in ("status", "rollback", "report"):
+        if command not in ("status", "rollback", "report", "pause"):
             from yani_engine.core.mcp_manager import connect_mcp
             await connect_mcp(self)
+
+        installed_signals: list[signal.Signals] = []
+        try:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._graceful_shutdown()))
+                    installed_signals.append(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+        except RuntimeError:
+            pass
 
         try:
             async with trace_span("command.execute", {"command.name": command}):
                 if command == "rollback":
                     from yani_engine.commands.handlers import handle_rollback
                     await handle_rollback(self, args)
+                elif command == "pause":
+                    from yani_engine.commands.handlers import handle_pause
+                    await handle_pause(self, args)
                 elif command == "execute":
                     from yani_engine.core.executor import WaveExecutor
                     await WaveExecutor(self).execute_pending_waves(args)
@@ -235,8 +289,23 @@ class LLMOrchestrator:
                 else:
                     print(f"Error: Unknown command '{command}'")
         finally:
+            try:
+                loop = asyncio.get_running_loop()
+                for sig in installed_signals:
+                    try:
+                        loop.remove_signal_handler(sig)
+                    except (NotImplementedError, RuntimeError, ValueError):
+                        pass
+            except RuntimeError:
+                pass
+
             from yani_engine.core.sandbox import _teardown_warm_sandbox
             from yani_engine.core.archiver import archive_stale_sessions
+            from yani_engine.core.telemetry import bind_journal_session
+
+            if getattr(self, "journal", None) is not None:
+                await self.journal.flush()
+            bind_journal_session(None, None)
 
             await _teardown_warm_sandbox()
             if command not in ["status", "report"]:

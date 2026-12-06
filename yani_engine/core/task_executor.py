@@ -27,14 +27,17 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import os
 import re
+import socket
 import subprocess
 import sys
 import uuid
 from typing import TYPE_CHECKING
 
 from yani_engine.core.config import config
+from yani_engine.core.telemetry import bind_journal_session
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
     ASTMemoryMapper,
@@ -133,6 +136,43 @@ class TaskExecutor:
         )
         await update_task_registry_row(task_id, "in_progress", session_id)
         await append_session_log_row(session_id, task_id)
+
+        journal = getattr(o, "journal", None)
+        o.active_session_id = session_id
+        if journal is not None:
+            bind_journal_session(journal, session_id)
+            snap = await asyncio.to_thread(self._collect_checkpoint_snapshot)
+            await journal.append_event(
+                session_id,
+                "task_started",
+                {
+                    "host": "engine",
+                    "mode": "autonomous",
+                    "pid": os.getpid(),
+                    "hostname": socket.gethostname(),
+                    "task_id": task_id,
+                    "phase": "execute",
+                    "git_head": snap["git_head"],
+                    "branch": snap["branch"],
+                },
+                critical=True,
+            )
+            await journal.update_index(
+                lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                    {
+                        "session_id": session_id,
+                        "status": "active",
+                        "host": "engine",
+                        "mode": "autonomous",
+                        "pid": os.getpid(),
+                        "hostname": socket.gethostname(),
+                        "last_task": task_id,
+                        "last_phase": "execute",
+                        "git_head": snap["git_head"],
+                        "branch": snap["branch"],
+                    }
+                )
+            )
 
         # ------------------------------------------------------------------
         # 5. Parse effort tier and route to provider
@@ -328,7 +368,31 @@ Mandatory rules:
                 await update_task_registry_row(task_id, "awaiting-review")
                 await flush_task_registry()
 
+            if journal is not None:
+                await journal.flush()
+                snap = await asyncio.to_thread(self._collect_checkpoint_snapshot)
+                await journal.append_event(
+                    session_id,
+                    "checkpoint",
+                    {"task_id": task_id, "phase": "checkpoint", **snap},
+                    critical=True,
+                )
+                await journal.append_event(
+                    session_id,
+                    "task_completed",
+                    {"task_id": task_id, "phase": "completed", "git_head": snap["git_head"], "branch": snap["branch"]},
+                    critical=True,
+                )
+
         except BudgetExhaustedException:
+            if journal is not None:
+                await journal.flush()
+                await journal.append_event(
+                    session_id,
+                    "task_failed",
+                    {"task_id": task_id, "reason": "budget_exhausted"},
+                    critical=True,
+                )
             print(
                 f"Task {task_id} interrupted: Budget exhausted at "
                 f"{o.budget_manager.estimated_tokens} tokens.",
@@ -341,3 +405,46 @@ Mandatory rules:
             else:
                 await o._graceful_shutdown(task_id)
             raise
+        except Exception as exc:
+            if journal is not None:
+                await journal.flush()
+                await journal.append_event(
+                    session_id,
+                    "task_failed",
+                    {"task_id": task_id, "reason": str(exc)[:300]},
+                    critical=True,
+                )
+            raise
+        finally:
+            bind_journal_session(None, None)
+
+    @staticmethod
+    def _collect_checkpoint_snapshot() -> dict:
+        def _file_hash(path: str) -> str | None:
+            if not os.path.isfile(path):
+                return None
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+
+        git_head = None
+        branch = None
+        dirty_files: list[str] = []
+        try:
+            r_h = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r_h.returncode == 0:
+                git_head = r_h.stdout.strip() or None
+            r_b = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r_b.returncode == 0:
+                branch = r_b.stdout.strip() or None
+            r_s = subprocess.run(["git", "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5)
+            if r_s.returncode == 0:
+                dirty_files = [l[3:].strip() for l in r_s.stdout.splitlines() if len(l) > 3]
+        except Exception:
+            pass
+        return {
+            "memory_hash": _file_hash("memory.md"),
+            "plan_hash": _file_hash("plan.json"),
+            "git_head": git_head,
+            "branch": branch,
+            "dirty_files": dirty_files,
+        }

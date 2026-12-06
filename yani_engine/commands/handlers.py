@@ -615,3 +615,97 @@ async def handle_rollback(orchestrator: "LLMOrchestrator", args: list) -> None:
         )
 
     print(f"\nRollback complete. Restored {len(tasks_to_rollback)} task(s).")
+
+
+# ---------------------------------------------------------------------------
+# handle_pause
+# ---------------------------------------------------------------------------
+
+async def handle_pause(orchestrator: "LLMOrchestrator", args: list) -> None:
+    """Pause the current engine session and persist a durable handoff in .yani/journal/."""
+    import datetime
+    import socket
+    import uuid
+    from yani_engine.core.journal import AsyncSessionJournal
+
+    next_scope = ""
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok == "--next-scope" and i + 1 < len(args):
+            next_scope = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--next-scope="):
+            next_scope = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            next_scope = f"{next_scope} {tok}".strip() if next_scope else tok
+        i += 1
+
+    if not next_scope:
+        next_scope = "Resume pending tasks"
+
+    journal = getattr(orchestrator, "journal", None) or AsyncSessionJournal(os.getcwd())
+    sid = getattr(orchestrator, "active_session_id", None)
+    if not sid:
+        idx = await journal.read_index()
+        sessions = idx.get("sessions", {})
+        if sessions:
+            sid = max(sessions.items(), key=lambda item: str(item[1].get("last_ts") or ""))[0]
+        else:
+            sid = f"S-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+    def _git_info():
+        head = branch = None
+        dirty: list[str] = []
+        try:
+            r_h = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r_h.returncode == 0:
+                head = r_h.stdout.strip() or None
+            r_b = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r_b.returncode == 0:
+                branch = r_b.stdout.strip() or None
+            r_s = subprocess.run(["git", "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5)
+            if r_s.returncode == 0:
+                dirty = [l[3:].strip() for l in r_s.stdout.splitlines() if len(l) > 3]
+        except Exception:
+            pass
+        return head, branch, dirty
+
+    git_head, branch, dirty_files = await asyncio.to_thread(_git_info)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    payload = {
+        "host": "engine",
+        "mode": "autonomous",
+        "pid": os.getpid(),
+        "hostname": socket.gethostname(),
+        "next_scope": next_scope,
+        "git_head": git_head,
+        "branch": branch,
+        "dirty_files": dirty_files,
+        "phase": "paused",
+    }
+    ev_pause = await journal.append_event(sid, "pause", payload, critical=True, ts=now_iso)
+    ev_handoff = await journal.append_event(sid, "handoff", payload, critical=True, ts=now_iso)
+    last_seq = ev_handoff["seq"] if ev_handoff else (ev_pause["seq"] if ev_pause else 1)
+
+    await journal.update_index(
+        lambda idx: idx["sessions"].setdefault(sid, {}).update(
+            {
+                "session_id": sid,
+                "status": "paused",
+                "host": "engine",
+                "mode": "autonomous",
+                "pid": os.getpid(),
+                "hostname": socket.gethostname(),
+                "last_ts": now_iso,
+                "last_seq": last_seq,
+                "next_scope": next_scope,
+                "git_head": git_head,
+                "branch": branch,
+            }
+        )
+    )
+    print(f"Session {sid} paused. Next scope: {next_scope}")

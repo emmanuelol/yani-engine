@@ -6,7 +6,7 @@ from yani_engine.core.config import config
 
 async def main_async():
     parser = argparse.ArgumentParser(description="yani-engine CLI")
-    parser.add_argument("command", choices=["start", "execute", "resume", "report", "rollback", "update-docs", "audit", "iterate", "status"])
+    parser.add_argument("command", choices=["start", "execute", "resume", "pause", "report", "rollback", "update-docs", "audit", "iterate", "status"])
     parser.add_argument("--provider", choices=["auto", "gemini", "anthropic", "agy", "local"], help="LLM provider override")
     parser.add_argument("--model", help="Model override")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose mode")
