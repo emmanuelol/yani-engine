@@ -30,12 +30,38 @@ from opentelemetry.trace import Span, Status, StatusCode
 _TRACER_PROVIDER: Optional[TracerProvider] = None
 _METER_PROVIDER: Optional[MeterProvider] = None
 _IS_INITIALIZED: bool = False
+_ACTIVE_JOURNAL: Optional[Any] = None
+_ACTIVE_JOURNAL_SESSION_ID: Optional[str] = None
 
 # Metric instruments
 _TOKEN_COUNTER = None
 _LLM_LATENCY_HISTOGRAM = None
 _MCP_DURATION_HISTOGRAM = None
 _CIRCUIT_BREAKER_COUNTER = None
+
+
+def bind_journal_session(journal: Optional[Any], session_id: Optional[str]) -> None:
+    """Bind or unbind an AsyncSessionJournal session for non-blocking structlog mirroring."""
+    global _ACTIVE_JOURNAL, _ACTIVE_JOURNAL_SESSION_ID
+    _ACTIVE_JOURNAL = journal
+    _ACTIVE_JOURNAL_SESSION_ID = session_id
+
+
+def _journal_sink_processor(logger: Any, method_name: str, event_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Non-blocking structlog processor mirroring structured events to the active journal."""
+    if _ACTIVE_JOURNAL is not None and _ACTIVE_JOURNAL_SESSION_ID:
+        try:
+            payload = dict(event_dict)
+            payload.setdefault("level", method_name)
+            _ACTIVE_JOURNAL.enqueue_event(
+                _ACTIVE_JOURNAL_SESSION_ID,
+                "telemetry",
+                payload,
+                critical=False,
+            )
+        except Exception:
+            pass
+    return event_dict
 
 
 def get_logger(name: str = "yani-engine") -> structlog.BoundLogger:
@@ -63,6 +89,7 @@ def init_telemetry(
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso"),
+        _journal_sink_processor,
     ]
     if log_format == "json":
         processors.append(structlog.processors.JSONRenderer())

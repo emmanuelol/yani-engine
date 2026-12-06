@@ -66,6 +66,11 @@ class AppConfig(BaseSettings):
     otlp_endpoint: str = "http://localhost:4318/v1/traces"
     log_format: str = "console"  # "console" or "json"
 
+    # Durable Session Journal (ADR-003)
+    journal_enabled: bool = True
+    journal_max_blob_mb: int = 50
+    journal_retention_days: int = 30
+
     class Config:
         env_file = (os.path.expanduser("~/.gemini/config/plugins/yani-engine/.env"), ".env")
         env_file_encoding = "utf-8"
