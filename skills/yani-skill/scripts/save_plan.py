@@ -118,11 +118,11 @@ def main() -> int:
     plan_hash = hashlib.sha256(canonical).hexdigest()
     formatted = (json.dumps(plan, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    # Atomic write of workspace plan.json and .yani/journal/plan.json
-    journal.atomic_write_bytes(cwd / "plan.json", formatted)
+    # Atomic write of workspace plan.json (0o644) and .yani/journal/plan.json (0o600)
+    journal.atomic_write_bytes(cwd / "plan.json", formatted, mode=0o644)
     jdir = journal.journal_dir(cwd)
     jdir.mkdir(parents=True, exist_ok=True)
-    journal.atomic_write_bytes(jdir / "plan.json", formatted)
+    journal.atomic_write_bytes(jdir / "plan.json", formatted, mode=0o600)
 
     sid = args.session_id or f"S-lite-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     git_head, branch = _git_info(cwd)

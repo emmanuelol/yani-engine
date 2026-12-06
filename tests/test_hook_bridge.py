@@ -546,6 +546,7 @@ def test_hook_bridge_session_start_auto_resume_host_schema(tmp_path, host):
     assert "git_drift" in ctx.lower() or "drift" in ctx.lower()
     if host == "gemini":
         assert out["decision"] == "allow"
+        assert "S-prev-1" in out.get("systemMessage", "")
     else:
         assert "decision" not in out
 

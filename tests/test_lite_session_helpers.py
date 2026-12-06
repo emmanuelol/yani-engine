@@ -64,6 +64,9 @@ def test_save_plan_pause_git_drift_and_resume_reconciliation(tmp_path):
     assert save_out["ok"] is True
     assert (tmp_path / "plan.json").is_file()
     assert (tmp_path / ".yani" / "journal" / "plan.json").is_file()
+    import stat
+    assert stat.S_IMODE((tmp_path / "plan.json").stat().st_mode) == 0o644
+    assert stat.S_IMODE((tmp_path / ".yani" / "journal" / "plan.json").stat().st_mode) == 0o600
 
     # Touch planned file + rogue file, then pause
     (tmp_path / "src").mkdir()

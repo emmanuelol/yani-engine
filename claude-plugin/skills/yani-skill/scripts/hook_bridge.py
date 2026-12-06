@@ -408,53 +408,19 @@ def _handle_session_start(host: str, cwd: Path) -> int:
     if not markers:
         return _allow(host)
     msg = f"yani-engine harness active in {cwd.name} (markers: {', '.join(markers)})."
-
-    if journal is not None and (cwd / ".yani" / "journal").is_dir():
-        try:
-            idx = journal.read_index(cwd)
-            sessions = idx.get("sessions", {})
-            resumable: list[tuple[str, dict[str, Any], str]] = []
-            for sid, entry in sessions.items():
-                eff = journal.detect_session_status(entry)
-                if eff in ("paused", "interrupted"):
-                    resumable.append((sid, entry, eff))
-            if resumable:
-                sid, entry, eff = max(resumable, key=lambda item: str(item[1].get("last_ts") or ""))
-                drift_parts: list[str] = []
-                saved_head = entry.get("git_head")
-                saved_branch = entry.get("branch")
-                try:
-                    rh = subprocess.run(["git", "-C", str(cwd), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=3)
-                    rb = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=3)
-                    curr_head = rh.stdout.strip() if rh.returncode == 0 else None
-                    curr_branch = rb.stdout.strip() if rb.returncode == 0 else None
-                    if saved_branch and curr_branch and saved_branch != curr_branch:
-                        drift_parts.append(f"branch {saved_branch}->{curr_branch}")
-                    if saved_head and curr_head and saved_head != curr_head:
-                        drift_parts.append(f"head {str(saved_head)[:7]}->{curr_head[:7]}")
-                except Exception:
-                    pass
-                drift_note = f"; git_drift: {', '.join(drift_parts)}" if drift_parts else ""
-                msg += (
-                    f" Resumable session {sid} ({eff}): "
-                    f"last_task={entry.get('last_task') or 'none'}, "
-                    f"last_phase={entry.get('last_phase') or 'none'}, "
-                    f"next_scope={entry.get('next_scope') or 'Continue active plan'}"
-                    f"{drift_note}."
-                )
-        except Exception as exc:
-            print(f"[hook_bridge:session_start] journal read failed: {exc}", file=sys.stderr)
+    if journal is not None:
+        msg = journal.build_session_start_context(cwd, msg)
 
     _journal_record(cwd, "session_start", {"host": host, "markers": markers}, critical=False)
-    return _allow(
-        host,
-        extra={
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": msg,
-            }
-        },
-    )
+    extra: dict[str, Any] = {
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": msg,
+        }
+    }
+    if host == "gemini":
+        extra["systemMessage"] = msg
+    return _allow(host, extra=extra)
 
 
 def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, Any]) -> int:
