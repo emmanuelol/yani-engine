@@ -28,3 +28,17 @@ def test_lint_frontmatter_rejects_skill_name_dir_mismatch(tmp_path):
     res = subprocess.run([sys.executable, str(LINT_SCRIPT), str(skill_md)], capture_output=True, text=True)
     assert res.returncode == 1
     assert "must match directory" in res.stdout or "must match directory" in res.stderr
+
+
+def test_yani_skill_and_readme_document_durable_journal():
+    skill_text = (REPO_ROOT / "skills" / "yani-skill" / "SKILL.md").read_text(encoding="utf-8")
+    assert "No tienes registro persistente" not in skill_text
+    assert "save_plan.py" in skill_text
+    assert "resume_session.py" in skill_text
+    assert "--pause" in skill_text
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "yani pause" in readme_text
+    assert "yani resume" in readme_text
+    assert ".yani/journal/" in readme_text
+    assert "No `ANTHROPIC_API_KEY` is required" in readme_text

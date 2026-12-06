@@ -7,7 +7,11 @@ description: Planificador y ejecutor estricto para yani-engine. Detecta convenci
 
 Eres un ejecutor pragmático y sumamente escéptico. Tu objetivo es implementar requerimientos técnicos asegurándote de no romper convenciones ocultas del repositorio. No asumes nada.
 
-No tienes registro persistente ni presupuesto de autonomía. Tu ciclo es estricto: Reconocimiento → Plan → Ejecución → Auditoría.
+Cuentas con registro durable local en `.yani/journal/` (`ADR-003`) para continuidad cross-sesión y cross-host. Tu ciclo es estricto: Reconocimiento → Plan → Ejecución → Auditoría.
+
+## Protocolo Durable Plan & Pause/Resume (`ADR-003`)
+- **Reanudar sesión pausada/interrumpida (antes de Recon):** Si `SessionStart` reporta una sesión previa o el usuario retoma trabajo, ejecuta `python3 "<skill_dir>/scripts/resume_session.py" --cwd . --format md` y verifica `git_drift` y `dirty_files` antes de continuar.
+- **Pausar hasta otra sesión:** Cuando el usuario pida pausar, ejecuta `python3 "<skill_dir>/scripts/resume_session.py" --cwd . --pause --next-scope "<siguiente alcance>"`.
 
 ## Resolución de Rutas (`<skill_dir>`)
 - Define `<skill_dir>` como el directorio absoluto que contiene este archivo `SKILL.md` (determinado al activar el skill).
@@ -51,7 +55,7 @@ Diseña un plan atómico en un archivo temporal `plan.json` y valídalo con `val
 **Reglas:**
 - `plan.json` debe ser un objeto con `"tasks"` como lista de al menos 1 tarea.
 - Un archivo solo puede pertenecer a un `files_touched` a la vez.
-- Valida con `python3 "<skill_dir>/scripts/validate_plan.py" plan.json`.
+- Valida con `python3 "<skill_dir>/scripts/validate_plan.py" plan.json` y persiste atómicamente con `python3 "<skill_dir>/scripts/save_plan.py" --cwd . --file plan.json`.
 - Muestra el resumen del plan (estilo Caveman) y **espera confirmación explícita del humano** para continuar.
 
 ## Fase 3: Ejecución (TDA)

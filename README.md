@@ -132,6 +132,7 @@ Senior engineering leadership is defined by conscious tradeoffs:
 
 * **[ADR-001: Markdown AST DOM (`memory.md`) Over SQLite](docs/adrs/ADR-001-memory-md-over-sqlite.md)**: We deliberately chose a Markdown AST DOM (`markdown-it-py`) over an embedded SQLite database. This guarantees human-readability, git-trackability of all agent decisions, and zero external DB dependencies, while mitigating concurrency risks via `MultiLoopAsyncLock` and atomic disk flushes.
 * **[ADR-002: Multi-Host Extension & Hook Contracts (Ruta B)](docs/adrs/ADR-002-multi-host-contracts.md)**: Empirically validated 3-host topology (`agy` + Gemini CLI + Claude Code) using an isolated real-copy `claude-plugin/` bundle (zero symlinks) built and checked deterministically via `scripts/build_claude_bundle.py`, with a stdlib-only `hook_bridge.py` enforcing `plan.json` and diff gates.
+* **[ADR-003: Durable Session Journal & Cross-Host Resume](docs/adrs/ADR-003-durable-session-journal.md)**: Shared, crash-safe local execution journal in `.yani/journal/` (`schema_version: 1`, cooperative `.lock`, selective `fsync`, secret redaction, `0o700`/`0o600` permissions, 50 MB LRU blob cap) supporting cross-host pause/resume (`yani pause` / `yani resume` and `/yani-skill` `save_plan.py` / `resume_session.py`) while preserving `memory.md` as Task Registry SSOT.
 * **Vendor Tiering (Brain vs Hands)**: Heavy architectural refactors (`large` effort) route to cloud models (Gemini Pro or Anthropic Claude Sonnet via `YANI_PROVIDER=anthropic`), while small tasks route to fast/local models (Gemini Flash, Claude Haiku, or Ollama/vLLM) to conserve budget.
 * **[ROADMAP.md](ROADMAP.md)**: Detailed phase milestones spanning local containment, enterprise OTel visualizers, and distributed multi-agent mesh.
 
@@ -221,7 +222,8 @@ sequenceDiagram
 * **/yani-engine iterate**: Refines existing plans based on new user requirements.
 * **/yani-engine audit**: Autonomous QA Harness loop testing completed tasks and generating fix tasks.
 * **/yani-engine generate-demo**: Deterministic VHS + Docker demo generation for documentation.
-* **/yani-engine resume**: Recovers interrupted wave sessions from disk checkpoints.
+* **/yani-engine resume**: Recovers interrupted or paused sessions from disk checkpoints and reconciles `.yani/journal/` with `memory.md` and live `git` drift.
+* **/yani-engine pause**: Pauses the active engine session (`yani pause --next-scope "..."`) and writes a durable handoff to `.yani/journal/`.
 * **/yani-engine rollback**: Restores working tree from `.yani/rollbacks/` checkpoints.
 * **/yani-engine report**: Summarizes CodeGraph impact, token usage, and completed waves.
 * **/yani-engine update-docs**: Synchronizes repository documentation with codebase state.
