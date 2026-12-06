@@ -1,0 +1,129 @@
+"""Tests for stdlib-only lite helpers save_plan.py and resume_session.py."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "skills" / "yani-skill" / "scripts"
+SAVE_PLAN = SCRIPTS_DIR / "save_plan.py"
+RESUME_SESSION = SCRIPTS_DIR / "resume_session.py"
+
+
+def _init_git_repo(repo: Path, branch: str = "dev") -> str:
+    subprocess.run(["git", "init", "-b", branch], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@yani.local"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "yani-test"], cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("# test\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.parametrize("bad_plan", [{}, [], {"tasks": []}])
+def test_save_plan_rejects_invalid_and_does_not_write(tmp_path, bad_plan):
+    _init_git_repo(tmp_path)
+    res = subprocess.run(
+        [sys.executable, str(SAVE_PLAN), "--cwd", str(tmp_path)],
+        input=json.dumps(bad_plan),
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 1
+    out = json.loads(res.stdout)
+    assert out["ok"] is False
+    assert not (tmp_path / "plan.json").exists()
+
+
+def test_save_plan_pause_git_drift_and_resume_reconciliation(tmp_path):
+    head1 = _init_git_repo(tmp_path, branch="dev")
+
+    valid_plan = {
+        "tasks": [
+            {
+                "id": "T-01",
+                "description": "Implement feature",
+                "files_touched": ["src/app.py"],
+                "verification": {"command": "pytest -q"},
+            }
+        ]
+    }
+    res_save = subprocess.run(
+        [sys.executable, str(SAVE_PLAN), "--cwd", str(tmp_path), "--session-id", "S-lite-1", "--host", "gemini"],
+        input=json.dumps(valid_plan),
+        text=True,
+        capture_output=True,
+    )
+    assert res_save.returncode == 0, res_save.stdout + res_save.stderr
+    save_out = json.loads(res_save.stdout)
+    assert save_out["ok"] is True
+    assert (tmp_path / "plan.json").is_file()
+    assert (tmp_path / ".yani" / "journal" / "plan.json").is_file()
+
+    # Touch planned file + rogue file, then pause
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "rogue.py").write_text("y = 2\n", encoding="utf-8")
+
+    res_pause = subprocess.run(
+        [
+            sys.executable,
+            str(RESUME_SESSION),
+            "--cwd",
+            str(tmp_path),
+            "--session-id",
+            "S-lite-1",
+            "--pause",
+            "--next-scope",
+            "Finish T-01 tests",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res_pause.returncode == 0, res_pause.stdout + res_pause.stderr
+    pause_out = json.loads(res_pause.stdout)
+    assert pause_out["ok"] is True
+    assert pause_out["status"] == "paused"
+
+    # Simulate next-day git drift (new branch + new commit)
+    subprocess.run(["git", "checkout", "-b", "feature/next-day"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "README.md").write_text("# updated\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "next day"], cwd=tmp_path, check=True, capture_output=True)
+    head2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+    assert head1 != head2
+
+    # Corrupt index.json to 0 bytes to verify rebuild fallback during resume
+    (tmp_path / ".yani" / "journal" / "index.json").write_bytes(b"")
+
+    res_resume = subprocess.run(
+        [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_resume.returncode == 0, res_resume.stdout + res_resume.stderr
+    r_out = json.loads(res_resume.stdout)
+    assert r_out["ok"] is True
+    assert r_out["session_id"] == "S-lite-1"
+    assert r_out["status"] == "paused"
+    assert r_out["next_scope"] == "Finish T-01 tests"
+    assert r_out["git_drift"]["detected"] is True
+    assert r_out["git_drift"]["branch_changed"] is True
+    assert r_out["git_drift"]["head_changed"] is True
+    assert "src/app.py" in r_out["dirty_in_plan"]
+    assert "rogue.py" in r_out["dirty_outside_plan"]
+
+    # Also check markdown output mode
+    res_md = subprocess.run(
+        [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path), "--format", "md"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_md.returncode == 0
+    assert "S-lite-1" in res_md.stdout
+    assert "Finish T-01 tests" in res_md.stdout
