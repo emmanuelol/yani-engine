@@ -123,6 +123,14 @@ class PromptBuilder:
                 ]
             )
 
+        # Keep static prefix contiguous (SYSTEM_INSTRUCTIONS.md + lib/*.md + skills/<cmd>/INSTRUCTIONS.md)
+        # before dynamic knowledge + memory.md to maximize prompt cache hit rates.
+        if command and command != "execute":
+            skill_path = os.path.join(o.plugin_root, "skills", command, "INSTRUCTIONS.md")
+            skill_content = await o.local_tools[0](skill_path)
+            if skill_content and not skill_content.startswith("Error"):
+                instructions.append(f"# COMMAND SPECIFIC INSTRUCTIONS ({command})\n{skill_content}")
+
         # OP-2 Selective Load: Inject the Knowledge Index as semantic memory
         knowledge_index = await o.local_tools[0]("knowledge/index.md")
         if not knowledge_index or knowledge_index.startswith("Error"):
@@ -133,12 +141,6 @@ class PromptBuilder:
 
         instructions.append(f"# DURABLE SEMANTIC MEMORY (Knowledge Vault)\n{knowledge_index}")
         instructions.append(f"# CURRENT STATE (Working Memory)\n{memory_content}")
-
-        if command and command != "execute":
-            skill_path = os.path.join(o.plugin_root, "skills", command, "INSTRUCTIONS.md")
-            skill_content = await o.local_tools[0](skill_path)
-            if skill_content and not skill_content.startswith("Error"):
-                instructions.append(f"# COMMAND SPECIFIC INSTRUCTIONS ({command})\n{skill_content}")
 
         final_instructions = "\n\n".join(instructions)
         self._sys_inst_cache[cache_key] = final_instructions

@@ -27,14 +27,17 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import os
 import re
+import socket
 import subprocess
 import sys
 import uuid
 from typing import TYPE_CHECKING
 
 from yani_engine.core.config import config
+from yani_engine.core.telemetry import bind_journal_session
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
     ASTMemoryMapper,
@@ -134,6 +137,43 @@ class TaskExecutor:
         await update_task_registry_row(task_id, "in_progress", session_id)
         await append_session_log_row(session_id, task_id)
 
+        journal = getattr(o, "journal", None)
+        o.active_session_id = session_id
+        if journal is not None:
+            bind_journal_session(journal, session_id)
+            snap = await asyncio.to_thread(self._collect_checkpoint_snapshot)
+            await journal.append_event(
+                session_id,
+                "task_started",
+                {
+                    "host": "engine",
+                    "mode": "autonomous",
+                    "pid": os.getpid(),
+                    "hostname": socket.gethostname(),
+                    "task_id": task_id,
+                    "phase": "execute",
+                    "git_head": snap["git_head"],
+                    "branch": snap["branch"],
+                },
+                critical=True,
+            )
+            await journal.update_index(
+                lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                    {
+                        "session_id": session_id,
+                        "status": "active",
+                        "host": "engine",
+                        "mode": "autonomous",
+                        "pid": os.getpid(),
+                        "hostname": socket.gethostname(),
+                        "last_task": task_id,
+                        "last_phase": "execute",
+                        "git_head": snap["git_head"],
+                        "branch": snap["branch"],
+                    }
+                )
+            )
+
         # ------------------------------------------------------------------
         # 5. Parse effort tier and route to provider
         # ------------------------------------------------------------------
@@ -150,7 +190,11 @@ class TaskExecutor:
 
         active_provider = list(o.providers.values())[0]
 
-        if effort in ["medium", "large"] or getattr(o, "model", config.model_fast) == config.model_heavy:
+        if getattr(config, "model_overridden", False) and getattr(config, "model", None):
+            target_model = config.model
+            active_provider = o.providers.get("cloud", list(o.providers.values())[0])
+            print(f"[Override] Task {task_id} ({effort} effort) -> Routing to {target_model}")
+        elif effort in ["medium", "large"] or getattr(o, "model", config.model_fast) == config.model_heavy:
             target_model = config.model_heavy
             active_provider = o.providers.get("cloud", list(o.providers.values())[0])
             print(f"[Heavy Tier] Task {task_id} ({effort} effort) -> Routing to {target_model}")
@@ -161,11 +205,12 @@ class TaskExecutor:
             )
             print(f"[Fast Tier] Task {task_id} ({effort} effort) -> Routing to {target_model}")
 
+        system_instructions = await o.prompt_builder._get_system_instructions(command="execute", task_id=task_id)
         chat_session = await active_provider.create_chat_session(
             model_name=target_model,
             tools=o._get_tools_for_command("execute"),
+            system_instruction=system_instructions,
         )
-        system_instructions = await o.prompt_builder._get_system_instructions(command="execute", task_id=task_id)
 
         # ------------------------------------------------------------------
         # 6. Assemble prompt payload with CodeGraph/checkpoint protocols
@@ -196,9 +241,7 @@ class TaskExecutor:
 2. Skip codegraph_impact logging.
 3. Focus strictly on executing the code modification safely."""
 
-        prompt_payload = f"""{system_instructions}
-
-{cg_injection}
+        prompt_payload = f"""{cg_injection}
 
 # CHECKPOINT PROTOCOL
 {cp_protocol}
@@ -292,6 +335,7 @@ Mandatory rules:
                     task_id=task_id,
                     max_iterations=max_iters,
                     worker_id=worker_id,
+                    session_id=session_id,
                 )
                 o.budget_manager.check_and_harvest()
 
@@ -325,7 +369,55 @@ Mandatory rules:
                 await update_task_registry_row(task_id, "awaiting-review")
                 await flush_task_registry()
 
+            if journal is not None:
+                await journal.flush()
+                snap = await asyncio.to_thread(self._collect_checkpoint_snapshot)
+                await journal.append_event(
+                    session_id,
+                    "checkpoint",
+                    {"task_id": task_id, "phase": "checkpoint", **snap},
+                    critical=True,
+                )
+                ev_done = await journal.append_event(
+                    session_id,
+                    "task_completed",
+                    {"task_id": task_id, "phase": "completed", "git_head": snap["git_head"], "branch": snap["branch"]},
+                    critical=True,
+                )
+                await journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                        {
+                            "session_id": session_id,
+                            "status": "completed",
+                            "last_task": task_id,
+                            "last_phase": "completed",
+                            "last_seq": ev_done["seq"] if ev_done else None,
+                            "git_head": snap["git_head"],
+                            "branch": snap["branch"],
+                        }
+                    )
+                )
+
         except BudgetExhaustedException:
+            if journal is not None:
+                await journal.flush()
+                ev_fail = await journal.append_event(
+                    session_id,
+                    "task_failed",
+                    {"task_id": task_id, "reason": "budget_exhausted"},
+                    critical=True,
+                )
+                await journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                        {
+                            "session_id": session_id,
+                            "status": "interrupted",
+                            "last_task": task_id,
+                            "last_phase": "failed",
+                            "last_seq": ev_fail["seq"] if ev_fail else None,
+                        }
+                    )
+                )
             print(
                 f"Task {task_id} interrupted: Budget exhausted at "
                 f"{o.budget_manager.estimated_tokens} tokens.",
@@ -338,3 +430,57 @@ Mandatory rules:
             else:
                 await o._graceful_shutdown(task_id)
             raise
+        except Exception as exc:
+            if journal is not None:
+                await journal.flush()
+                ev_err = await journal.append_event(
+                    session_id,
+                    "task_failed",
+                    {"task_id": task_id, "reason": str(exc)[:300]},
+                    critical=True,
+                )
+                await journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                        {
+                            "session_id": session_id,
+                            "status": "interrupted",
+                            "last_task": task_id,
+                            "last_phase": "failed",
+                            "last_seq": ev_err["seq"] if ev_err else None,
+                        }
+                    )
+                )
+            raise
+        finally:
+            bind_journal_session(None, None)
+
+    @staticmethod
+    def _collect_checkpoint_snapshot() -> dict:
+        def _file_hash(path: str) -> str | None:
+            if not os.path.isfile(path):
+                return None
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+
+        git_head = None
+        branch = None
+        dirty_files: list[str] = []
+        try:
+            r_h = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r_h.returncode == 0:
+                git_head = r_h.stdout.strip() or None
+            r_b = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r_b.returncode == 0:
+                branch = r_b.stdout.strip() or None
+            r_s = subprocess.run(["git", "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5)
+            if r_s.returncode == 0:
+                dirty_files = [l[3:].strip() for l in r_s.stdout.splitlines() if len(l) > 3]
+        except Exception:
+            pass
+        return {
+            "memory_hash": _file_hash("memory.md"),
+            "plan_hash": _file_hash("plan.json"),
+            "git_head": git_head,
+            "branch": branch,
+            "dirty_files": dirty_files,
+        }

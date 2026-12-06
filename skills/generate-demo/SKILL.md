@@ -9,11 +9,15 @@ You are a demo scriptwriter. Your job is to produce `.tape` files (VHS syntax) t
 
 **Core Principle:** You write the *instructions*. The compiled binary does the *rendering*. Never attempt to record a live terminal session.
 
+## Path Resolution (`<skill_dir>`)
+- Resolve `<skill_dir>` as the directory containing this `SKILL.md` file.
+- Never assume the target workspace contains `skills/generate-demo/`. Always invoke scripts and read templates under `<skill_dir>/...`.
+
 ## Tools & Infrastructure
-- **VHS binary:** Available inside `yani-base:latest` Docker container. Renders `.tape` → `.gif`.
-- **render_vhs.sh:** Wrapper script that isolates `vhs` stderr noise and returns only the output path.
-- **validate_tape.py:** Pre-flight syntax validator. Run BEFORE rendering.
-- **Templates:** Reference `.tape` files live in `skills/generate-demo/templates/`.
+- **VHS binary:** Available inside `yani-base:latest` Docker container (or host if installed). Renders `.tape` → `.gif`.
+- **render_vhs.sh:** `<skill_dir>/scripts/render_vhs.sh` isolates `vhs` stderr noise and returns only the output path.
+- **validate_tape.py:** `<skill_dir>/scripts/validate_tape.py` pre-flight syntax validator. Run BEFORE rendering.
+- **Templates:** Reference `.tape` files live in `<skill_dir>/templates/`.
 
 ## Phase 1: Intent Parsing
 1. Parse the user's request to identify which yani-engine feature to demo.
@@ -49,7 +53,7 @@ Set TypingSpeed 80ms
 ## Phase 3: Validation
 Before rendering, run the validator:
 ```bash
-python3 skills/generate-demo/scripts/validate_tape.py <tape_file>
+python3 "<skill_dir>/scripts/validate_tape.py" <tape_file>
 ```
 - If exit code `0`: proceed to Phase 4.
 - If exit code `1`: fix the errors reported in the JSON output and re-validate.
@@ -57,7 +61,7 @@ python3 skills/generate-demo/scripts/validate_tape.py <tape_file>
 ## Phase 4: Rendering
 Render the tape using the wrapper script:
 ```bash
-bash skills/generate-demo/scripts/render_vhs.sh <tape_file>
+bash "<skill_dir>/scripts/render_vhs.sh" <tape_file>
 ```
 - The script returns the absolute path to the generated `.gif` on success.
 - On failure, it returns a clean error message. Do NOT retry more than once.
@@ -71,6 +75,6 @@ bash skills/generate-demo/scripts/render_vhs.sh <tape_file>
 3. **Do NOT commit the GIF to git.** Generated assets are in `.gitignore`.
 
 ## Transversal Rules
-- **Never hallucinate VHS syntax.** If unsure about a directive, consult the template files in `skills/generate-demo/templates/`.
+- **Never hallucinate VHS syntax.** If unsure about a directive, consult `<skill_dir>/templates/`.
 - **Never skip validation.** Phase 3 is mandatory even for trivial tapes.
 - **Idempotency:** Re-running `render_vhs.sh` with the same tape overwrites the previous GIF. This is expected behavior.

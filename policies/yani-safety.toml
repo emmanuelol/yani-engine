@@ -1,0 +1,27 @@
+# yani-engine Gemini CLI extension safety policy
+# Tier 2 extension rules: destructive commands only (no allow rules, no yolo overrides,
+# no ask_user on git commit or pytest so headless -p runs stay unblocked).
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = ["rm -rf /", "sudo rm -rf"]
+decision = "deny"
+priority = 950
+
+[[rule]]
+toolName = "run_shell_command"
+commandRegex = '^git\s+push\s+.*(--force|-f)(\s|$)'
+decision = "deny"
+priority = 900
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "rm -rf"
+decision = "ask_user"
+priority = 800
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "git reset --hard"
+decision = "ask_user"
+priority = 800

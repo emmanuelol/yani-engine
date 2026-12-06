@@ -31,6 +31,9 @@ yani-engine operates dynamically. Whenever you invoke the `yani-engine` command,
 - `yani-engine status`: Displays live Task Registry status and MCP server health.
 - `yani-engine:yani-skill` (or `/yani-skill`): **Lite Fast-Path Mode** — Lightweight, deterministic planner & auditor for daily pairing without Docker setup.
 
+### Multi-Host Plugin Mode & `YANI_ENFORCEMENT`
+When installed as a **Claude Code plugin** (`claude-plugin/`) or **Gemini CLI extension**, `yani-engine` runs natively without requiring the Python engine or `ANTHROPIC_API_KEY` (proxy skills fall back to `<skill_dir>/INSTRUCTIONS.md`). Deterministic hooks (`hook_bridge.py`) enforce `plan.json` scope only in workspaces containing `.yani/`, `memory.md`, or `plan.json` markers, and can be tuned via `YANI_ENFORCEMENT=block|warn|off` (env or `.yani/config.toml`, default `block`).
+
 ---
 
 ## 🧑‍🏫 Tutorial: Choosing the Right Tool for the Job

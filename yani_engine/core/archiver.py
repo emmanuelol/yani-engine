@@ -20,10 +20,64 @@ introducing new deadlock surfaces.
 import os
 import re
 import asyncio
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 
+from yani_engine.core._journal_core import evict_blobs_lru, journal_lock
+from yani_engine.core.config import config
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import ASTMemoryMapper, split_markdown_cells, format_markdown_row
+
+
+async def archive_stale_journal_sessions(
+    root: str | Path = ".",
+    *,
+    retention_days: int | None = None,
+    max_blob_bytes: int | None = None,
+) -> None:
+    """Rotate closed/stale .yani/journal/<sid>.jsonl files to archive/ and enforce blob LRU cap."""
+    days = config.journal_retention_days if retention_days is None else retention_days
+    blob_cap = (
+        max(0, int(config.journal_max_blob_mb)) * 1024 * 1024
+        if max_blob_bytes is None
+        else max_blob_bytes
+    )
+    jdir = Path(root).resolve() / ".yani" / "journal"
+    if not jdir.is_dir():
+        return
+
+    def _rotate_sync() -> None:
+        cutoff = time.time() - (max(0, int(days)) * 86400)
+        try:
+            with journal_lock(root) as locked_dir:
+                archive_dir = locked_dir / "archive"
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                idx_path = locked_dir / "index.json"
+                idx_data = None
+                if idx_path.is_file() and idx_path.stat().st_size > 0:
+                    try:
+                        import json
+                        idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        idx_data = None
+
+                sessions = idx_data.get("sessions", {}) if isinstance(idx_data, dict) else {}
+                for p in list(locked_dir.glob("*.jsonl")):
+                    sid = p.stem
+                    entry = sessions.get(sid, {})
+                    status = str(entry.get("status") or "")
+                    try:
+                        mtime = p.stat().st_mtime
+                    except OSError:
+                        continue
+                    if status in ("completed", "interrupted") and mtime < cutoff:
+                        os.replace(p, archive_dir / p.name)
+                evict_blobs_lru(locked_dir / "blobs", blob_cap)
+        except OSError:
+            pass
+
+    await asyncio.to_thread(_rotate_sync)
 
 
 async def archive_stale_sessions() -> None:
@@ -40,6 +94,7 @@ async def archive_stale_sessions() -> None:
     archive_keep_sessions = 1
 
     if not os.path.exists("memory.md"):
+        await archive_stale_journal_sessions()
         return
 
     # --- Phase 1: Read memory.md under full lock ---
@@ -61,6 +116,7 @@ async def archive_stale_sessions() -> None:
     # --- Phase 3: Locate Section Boundaries ---
     sess_start, sess_end = ASTMemoryMapper.locate_heading_block(content, "##", "Session Log")
     if sess_start == -1:
+        await archive_stale_journal_sessions()
         return
 
     # --- Phase 4: Identify Terminal Sessions ---
@@ -85,10 +141,12 @@ async def archive_stale_sessions() -> None:
                     terminal_sessions.append((sid, line, i))
 
     if len(terminal_sessions) <= archive_keep_sessions:
+        await archive_stale_journal_sessions()
         return
 
     to_archive = terminal_sessions[:-archive_keep_sessions]
     if not to_archive:
+        await archive_stale_journal_sessions()
         return
 
     # --- Phase 4: Ensure archive directories exist (non-blocking) ---
@@ -270,3 +328,4 @@ async def archive_stale_sessions() -> None:
         f"Archived {len(to_archive)} session(s) → .yani/archive/ "
         f"({trimmed} lines trimmed from memory.md)"
     )
+    await archive_stale_journal_sessions()

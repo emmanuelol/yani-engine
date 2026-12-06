@@ -224,6 +224,7 @@ def create_mcp_wrapper(server_name: str, tool, mcp_sessions: dict, mcp_locks: di
     if doc_str and len(doc_str) > 1024:
         doc_str = doc_str[:1021] + "..."
     mcp_wrapper.__doc__ = doc_str
+    mcp_wrapper._mcp_input_schema = getattr(tool, "inputSchema", None)
 
     return mcp_wrapper
 

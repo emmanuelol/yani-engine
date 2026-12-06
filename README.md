@@ -2,7 +2,7 @@
 
 **The Production-Grade Safety Harness for Autonomous AI Coding Agents.**
 
-[![Tests](https://img.shields.io/badge/tests-65%20passed-success.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-159%20passed-success.svg)](tests/)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)](pyproject.toml)
 [![Sandbox](https://img.shields.io/badge/sandbox-Zero--Trust%20Docker-orange.svg)](Dockerfile)
 [![Observability](https://img.shields.io/badge/telemetry-OpenTelemetry%20%7C%20OTLP-purple.svg)](yani_engine/core/telemetry.py)
@@ -37,9 +37,9 @@ Autonomous AI coding agents fail not from lack of capability, but from lack of *
 
 ## 🚀 60-Second Quickstart
 
-`yani-engine` can be run **Standalone via CLI** or as a **Native Plugin** for Antigravity (`agy`).
+`yani-engine` runs **Standalone via CLI** or natively across **3 AI coding hosts**: **Antigravity (`agy`)**, **Gemini CLI**, and **Claude Code** (via isolated Ruta B bundle).
 
-### 1. Standalone CLI (Recommended for Direct Usage)
+### 1. Standalone CLI (Gemini, Anthropic Claude, or Local Ollama/vLLM)
 
 ```bash
 # Clone & install in isolated virtual environment
@@ -51,22 +51,43 @@ uv pip install -e .
 # Build the Zero-Trust Sandbox Base Image
 docker build -t yani-base:latest .
 
-# Configure API Key
+# Configure API Key (Gemini OR Anthropic)
 export GEMINI_API_KEY="your-gemini-api-key"
+# Or use Anthropic Claude:
+export YANI_PROVIDER="anthropic"
+export ANTHROPIC_API_KEY="your-anthropic-api-key"
 
 # Run your first safe refactor
 yani start "Refactor auth middleware to validate JWT expiry"
 yani execute
 ```
 
-### 2. Antigravity Client Plugin (`agy`)
+### 2. Multi-Host Installer (`agy`, Gemini CLI, Claude Code, Docker Test)
 
 ```bash
-# Automated global installer
-./install.sh
+# Antigravity (agy) global plugin (default)
+./install.sh --agy
 
-# Or link directly into agy
-agy plugin install ./
+# Gemini CLI Extension (manifests, hooks, policies, skills, agnes subagent)
+./install.sh --gemini-extension
+
+# Gemini CLI portable skills only (no global hooks/MCPs)
+./install.sh --gemini-skill-only
+
+# Claude Code isolated Ruta B plugin bundle (zero symlinks)
+./install.sh --claude-plugin
+
+# Full containerized test & multi-host validation suite (Dockerfile.test)
+./install.sh --docker-test
+```
+
+### 3. Claude Code Plugin (Keyless — No Python Engine or API Key Required)
+
+The isolated `claude-plugin/` bundle intentionally omits the Python engine. Without `yani` in `PATH`, proxy skills automatically fall back to their native `<skill_dir>/INSTRUCTIONS.md`, and Claude Code's own session auth/subscription drives execution under deterministic `hook_bridge.py` containment (`YANI_ENFORCEMENT=block|warn|off`, scoped to workspaces with `.yani/`, `memory.md`, or `plan.json` markers). **No `ANTHROPIC_API_KEY` is required.**
+
+```text
+/plugin marketplace add emmanuelol/yani-engine
+/plugin install yani-engine@yani-engine-marketplace
 ```
 
 ---
@@ -110,7 +131,9 @@ flowchart LR
 Senior engineering leadership is defined by conscious tradeoffs:
 
 * **[ADR-001: Markdown AST DOM (`memory.md`) Over SQLite](docs/adrs/ADR-001-memory-md-over-sqlite.md)**: We deliberately chose a Markdown AST DOM (`markdown-it-py`) over an embedded SQLite database. This guarantees human-readability, git-trackability of all agent decisions, and zero external DB dependencies, while mitigating concurrency risks via `MultiLoopAsyncLock` and atomic disk flushes.
-* **Vendor Tiering (Brain vs Hands)**: Heavy architectural refactors (`large` effort) route to cloud models (Gemini Pro), while small file audits route to local models (Ollama/vLLM) to conserve budget.
+* **[ADR-002: Multi-Host Extension & Hook Contracts (Ruta B)](docs/adrs/ADR-002-multi-host-contracts.md)**: Empirically validated 3-host topology (`agy` + Gemini CLI + Claude Code) using an isolated real-copy `claude-plugin/` bundle (zero symlinks) built and checked deterministically via `scripts/build_claude_bundle.py`, with a stdlib-only `hook_bridge.py` enforcing `plan.json` and diff gates.
+* **[ADR-003: Durable Session Journal & Cross-Host Resume](docs/adrs/ADR-003-durable-session-journal.md)**: Shared, crash-safe local execution journal in `.yani/journal/` (`schema_version: 1`, cooperative `.lock`, selective `fsync`, secret redaction, `0o700`/`0o600` permissions, 50 MB LRU blob cap) supporting cross-host pause/resume (`yani pause` / `yani resume` and `/yani-skill` `save_plan.py` / `resume_session.py`) while preserving `memory.md` as Task Registry SSOT.
+* **Vendor Tiering (Brain vs Hands)**: Heavy architectural refactors (`large` effort) route to cloud models (Gemini Pro or Anthropic Claude Sonnet via `YANI_PROVIDER=anthropic`), while small tasks route to fast/local models (Gemini Flash, Claude Haiku, or Ollama/vLLM) to conserve budget.
 * **[ROADMAP.md](ROADMAP.md)**: Detailed phase milestones spanning local containment, enterprise OTel visualizers, and distributed multi-agent mesh.
 
 ---
@@ -150,6 +173,7 @@ graph TD
     ORC -->|"Provider Interface"| LLM["yani_engine/core/llm_provider.py"]
     
     LLM --> Gemini["GeminiProvider"]
+    LLM --> Anthropic["AnthropicProvider"]
     LLM --> Local["LocalProvider (Ollama/vLLM)"]
     LLM --> Agy["AntigravityProvider"]
 ```
@@ -198,7 +222,8 @@ sequenceDiagram
 * **/yani-engine iterate**: Refines existing plans based on new user requirements.
 * **/yani-engine audit**: Autonomous QA Harness loop testing completed tasks and generating fix tasks.
 * **/yani-engine generate-demo**: Deterministic VHS + Docker demo generation for documentation.
-* **/yani-engine resume**: Recovers interrupted wave sessions from disk checkpoints.
+* **/yani-engine resume**: Recovers interrupted or paused sessions from disk checkpoints and reconciles `.yani/journal/` with `memory.md` and live `git` drift.
+* **/yani-engine pause**: Pauses the active engine session (`yani pause --next-scope "..."`) and writes a durable handoff to `.yani/journal/`.
 * **/yani-engine rollback**: Restores working tree from `.yani/rollbacks/` checkpoints.
 * **/yani-engine report**: Summarizes CodeGraph impact, token usage, and completed waves.
 * **/yani-engine update-docs**: Synchronizes repository documentation with codebase state.
@@ -209,7 +234,7 @@ sequenceDiagram
 
 ## 🧪 Verification & Test Suite
 
-Run the full automated test suite (65 unit, integration, and chaos tests):
+Run the full automated test suite (159 unit, integration, and chaos tests):
 
 ```bash
 pytest tests/ -q

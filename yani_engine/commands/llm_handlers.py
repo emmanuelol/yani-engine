@@ -69,14 +69,15 @@ async def handle_start(orchestrator: "LLMOrchestrator", args: list) -> None:
         print(f"CRITICAL: Failed to bootstrap memory.md: {e}")
         return
 
+    sys_inst = await orchestrator.prompt_builder._get_system_instructions("start")
     orchestrator.chat_session = await orchestrator.provider.create_chat_session(
         model_name=orchestrator.model,
         tools=orchestrator._get_tools_for_command("start"),
+        system_instruction=sys_inst,
     )
 
-    sys_inst = await orchestrator.prompt_builder._get_system_instructions("start")
     payload = (
-        f"{sys_inst}\n\nUSER DIRECTIVE: Execute the `start` command with arguments {args}. "
+        f"USER DIRECTIVE: Execute the `start` command with arguments {args}. "
         "Follow your COMMAND SPECIFIC INSTRUCTIONS strictly."
     )
 
@@ -122,14 +123,14 @@ async def handle_iterate(orchestrator: "LLMOrchestrator", args: list) -> None:
         )
         return
 
-    orchestrator.chat_session = await orchestrator.provider.create_chat_session(
-        model_name=getattr(orchestrator, "model", None) or __import__(
-            "yani_engine.core.config", fromlist=["config"]
-        ).config.model,
-        tools=orchestrator._get_tools_for_command("iterate"),
-    )
+    from yani_engine.core.config import config
 
     sys_inst = await orchestrator.prompt_builder._get_system_instructions("iterate")
+    orchestrator.chat_session = await orchestrator.provider.create_chat_session(
+        model_name=getattr(orchestrator, "model", None) or config.model or config.model_heavy,
+        tools=orchestrator._get_tools_for_command("iterate"),
+        system_instruction=sys_inst,
+    )
 
     enrich_context = ""
     if enrich_flag and "context7" in orchestrator.mcp_sessions:
@@ -141,7 +142,6 @@ async def handle_iterate(orchestrator: "LLMOrchestrator", args: list) -> None:
         )
 
     payload = (
-        f"{sys_inst}\n\n"
         f"USER DIRECTIVE: Execute the `iterate` command with the following instruction: "
         f"{prompt_text}\n{enrich_context}\n\n"
         "STRICT LIMIT: You may call `register_task_batch` at most ONE time, "

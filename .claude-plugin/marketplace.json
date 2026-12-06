@@ -1,0 +1,20 @@
+{
+  "name": "yani-engine-marketplace",
+  "description": "Self-hosted Claude Code plugin marketplace for the yani-engine deterministic agent harness.",
+  "owner": {
+    "name": "Emmanuel",
+    "url": "https://github.com/emmanuelol"
+  },
+  "plugins": [
+    {
+      "name": "yani-engine",
+      "description": "Deterministic containment harness and atomic execution skills for AI coding agents.",
+      "version": "1.0.0",
+      "author": {
+        "name": "Emmanuel",
+        "url": "https://github.com/emmanuelol"
+      },
+      "source": "./claude-plugin"
+    }
+  ]
+}

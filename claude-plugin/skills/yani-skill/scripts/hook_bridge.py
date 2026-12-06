@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""Stdlib-only multi-host hook bridge for Gemini CLI and Claude Code.
+
+Enforces plan.json file-scope gates, recon-only shell guards before plan.json
+exists, and end-of-turn working-tree audits without external dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    import journal  # type: ignore
+except Exception:  # pragma: no cover - defensive fallback
+    journal = None
+
+WRITE_TOOLS = {
+    "write_file",
+    "replace",
+    "edit_file",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+}
+SHELL_TOOLS = {"run_shell_command", "Bash", "execute_bash"}
+
+FORBIDDEN_COMPOUND_TOKENS = (
+    "\n",
+    "\r",
+    ";",
+    "&&",
+    "||",
+    "|",
+    ">>",
+    ">",
+    "<",
+    "&",
+    "$(",
+    "`",
+    "<(",
+    ">(",
+)
+
+SAFE_RECON_GIT_SUBCOMMANDS = {
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "grep",
+    "shortlog",
+}
+SAFE_RECON_BINS = {
+    "ls",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "stat",
+    "file",
+    "which",
+    "rg",
+    "grep",
+    "tree",
+    "jq",
+}
+SAFE_RECON_SCRIPTS = {
+    "cochange.py",
+    "verify_evidence.py",
+    "validate_plan.py",
+    "diff_audit.py",
+    "validate_tape.py",
+    "check_deps_parity.py",
+    "save_plan.py",
+    "resume_session.py",
+}
+FIND_MUTATING_FLAGS = {
+    "-delete",
+    "-exec",
+    "-execdir",
+    "-ok",
+    "-okdir",
+    "-fprint",
+    "-fprintf",
+}
+GIT_BRANCH_MUTATING_FLAGS = {
+    "-d",
+    "-D",
+    "-m",
+    "-M",
+    "-c",
+    "-C",
+    "--delete",
+    "--move",
+    "--copy",
+}
+
+
+def _resolve_enforcement(cwd: Path) -> str:
+    env_val = os.environ.get("YANI_ENFORCEMENT", "").strip().lower()
+    if env_val in {"block", "warn", "off"}:
+        return env_val
+
+    cfg_path = cwd / ".yani" / "config.toml"
+    if cfg_path.is_file():
+        if tomllib is None:
+            print(
+                f"[hook_bridge] tomllib unavailable (Python <3.11); skipping {cfg_path}",
+                file=sys.stderr,
+            )
+            return "block"
+        try:
+            data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+            raw = data.get("enforcement")
+            if not raw and isinstance(data.get("yani"), dict):
+                raw = data["yani"].get("enforcement")
+            if isinstance(raw, str):
+                val = raw.strip().lower()
+                if val in {"block", "warn", "off"}:
+                    return val
+        except Exception as exc:
+            print(f"[hook_bridge] failed reading {cfg_path}: {exc}", file=sys.stderr)
+
+    return "block"
+
+
+def _allow(host: str, reason: str | None = None, extra: dict[str, Any] | None = None) -> int:
+    if host == "gemini":
+        out: dict[str, Any] = {"decision": "allow"}
+        if reason:
+            out["reason"] = reason
+        if extra:
+            out.update(extra)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if extra:
+        print(json.dumps(extra, ensure_ascii=False))
+    return 0
+
+
+def _deny_or_warn(host: str, enforcement: str, reason: str) -> int:
+    if enforcement == "off":
+        return _allow(host)
+    if enforcement == "warn":
+        warn_msg = f"[WARN] {reason}"
+        print(warn_msg, file=sys.stderr)
+        if host == "gemini":
+            print(json.dumps({"decision": "allow", "reason": warn_msg}, ensure_ascii=False))
+        return 0
+    if host == "gemini":
+        print(json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False))
+        return 0
+    print(reason, file=sys.stderr)
+    return 2
+
+
+def _is_yani_project(cwd: Path) -> bool:
+    return any((cwd / m).exists() for m in (".yani", "memory.md", "plan.json"))
+
+
+def _journal_record(
+    cwd: Path,
+    event: str,
+    data: dict[str, Any],
+    *,
+    critical: bool = False,
+    session_id: str | None = None,
+) -> None:
+    """Best-effort journal append; never raises or alters gate decisions."""
+    if journal is None or not _is_yani_project(cwd):
+        return
+    try:
+        sid = (
+            session_id
+            or os.environ.get("YANI_SESSION_ID", "").strip()
+            or f"S-hook-{cwd.name or 'ws'}"
+        )
+        journal.append_event(cwd, sid, event, data, critical=critical)
+    except Exception as exc:
+        print(f"[hook_bridge:journal] best-effort write failed: {exc}", file=sys.stderr)
+
+
+def _is_bootstrap_path(rel_posix: str) -> bool:
+    norm = rel_posix
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm in {"plan.json", "memory.md", "memory.md.lock"}:
+        return True
+    return norm.startswith(".yani/") or norm.startswith("knowledge/")
+
+
+def _normalize_rel_path(cwd: Path, raw_path: str) -> str | None:
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    p = Path(raw_path)
+    resolved = p.resolve() if p.is_absolute() else (cwd / p).resolve()
+    try:
+        return resolved.relative_to(cwd).as_posix()
+    except ValueError:
+        return None
+
+
+def _load_plan_allowed_files(cwd: Path) -> tuple[bool, set[str], str | None]:
+    plan_path = cwd / "plan.json"
+    if not plan_path.is_file():
+        return False, set(), "plan.json missing"
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, set(), f"invalid JSON: {exc}"
+
+    if not isinstance(plan, dict):
+        return False, set(), "root must be JSON object"
+    tasks = plan.get("tasks")
+    if not isinstance(tasks, list) or len(tasks) < 1:
+        return False, set(), "'tasks' must be non-empty list"
+
+    allowed: set[str] = set()
+    for task in tasks:
+        if not isinstance(task, dict):
+            return False, set(), "each task must be object"
+        ft = task.get("files_touched")
+        if not isinstance(ft, list):
+            continue
+        for entry in ft:
+            if isinstance(entry, str) and entry.strip():
+                rel = _normalize_rel_path(cwd, entry.strip())
+                if rel:
+                    allowed.add(rel)
+    return True, allowed, None
+
+
+def _is_destructive_command(cmd: str) -> bool:
+    patterns = (
+        r"(^|\s)(sudo\s+)?rm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)\s+/(\s|$)",
+        r"(^|\s)git\s+push\s+.*(--force|-f)(\s|$)",
+        r"(^|\s)git\s+reset\s+--hard(\s|$)",
+    )
+    return any(re.search(pat, cmd) for pat in patterns)
+
+
+def _strip_env_and_rtk(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[idx]):
+        idx += 1
+    rem = tokens[idx:]
+    if rem and rem[0] == "rtk":
+        rem = rem[1:]
+    return rem
+
+
+def _is_orchestrator_proxy_cmd(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    head = Path(tokens[0]).name
+    if head in {"yani", "yani-engine", "run_yani.sh"}:
+        return True
+    if head in {"bash", "sh"} and len(tokens) >= 2 and Path(tokens[1]).name == "run_yani.sh":
+        return True
+    return False
+
+
+def _is_safe_recon_command(tokens: list[str]) -> bool:
+    if not tokens:
+        return True
+
+    head = Path(tokens[0]).name
+
+    if head in SAFE_RECON_BINS:
+        return True
+
+    if head == "find":
+        return not any(tok in FIND_MUTATING_FLAGS for tok in tokens[1:])
+
+    if head == "git":
+        rest = tokens[1:]
+        # Skip global flags like -C <dir> or --no-pager
+        i = 0
+        while i < len(rest) and rest[i].startswith("-"):
+            if rest[i] in {"-C", "-c", "--git-dir", "--work-tree"}:
+                i += 2
+            else:
+                i += 1
+        if i >= len(rest):
+            return True
+        sub = rest[i]
+        sub_args = rest[i + 1 :]
+        if sub in SAFE_RECON_GIT_SUBCOMMANDS:
+            return True
+        if sub == "branch":
+            if any(a in GIT_BRANCH_MUTATING_FLAGS for a in sub_args):
+                return False
+            positional = [a for a in sub_args if not a.startswith("-")]
+            return len(positional) == 0
+        return False
+
+    if head == "pytest":
+        return True
+
+    if head == "ruff":
+        return (
+            len(tokens) >= 2
+            and tokens[1] == "check"
+            and "--fix" not in tokens
+            and "--unsafe-fixes" not in tokens
+        )
+
+    if head == "gemini":
+        return len(tokens) >= 2 and tokens[1] == "extensions"
+
+    if head == "claude":
+        return len(tokens) >= 2 and tokens[1] == "plugin"
+
+    if head == "uv":
+        if len(tokens) >= 3 and tokens[1] == "run":
+            return _is_safe_recon_command(tokens[2:])
+        return len(tokens) == 2 and tokens[1] == "--version"
+
+    if head in {"python", "python3"} or head.startswith("python3."):
+        rest = tokens[1:]
+        if not rest:
+            return False
+        if rest == ["--version"] or rest == ["-V"]:
+            return True
+        if "-c" in rest:
+            return False
+        if rest[0] == "-m":
+            return len(rest) >= 2 and rest[1] == "pytest"
+        script_arg = next((a for a in rest if not a.startswith("-")), None)
+        if script_arg and Path(script_arg).name in SAFE_RECON_SCRIPTS:
+            return True
+        return False
+
+    return False
+
+
+def _git_dirty_files(cwd: Path) -> set[str] | None:
+    check = subprocess.run(
+        ["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    if check.returncode != 0:
+        return None
+
+    changed: set[str] = set()
+    st = subprocess.run(
+        ["git", "-C", str(cwd), "status", "--porcelain", "-uall"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    if st.returncode == 0:
+        for line in st.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                old_p, new_p = path_part.split(" -> ", 1)
+                for p in (old_p.strip().strip('"'), new_p.strip().strip('"')):
+                    if p:
+                        changed.add(p)
+            else:
+                p = path_part.strip('"')
+                if p:
+                    changed.add(p)
+
+    diff = subprocess.run(
+        ["git", "-C", str(cwd), "diff", "--name-only", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    if diff.returncode == 0:
+        for line in diff.stdout.splitlines():
+            p = line.strip()
+            if p:
+                changed.add(p)
+
+    return changed
+
+
+def _handle_session_start(host: str, cwd: Path) -> int:
+    markers = [m for m in ("plan.json", "memory.md", ".yani") if (cwd / m).exists()]
+    if not markers:
+        return _allow(host)
+    msg = f"yani-engine harness active in {cwd.name} (markers: {', '.join(markers)})."
+    if journal is not None:
+        msg = journal.build_session_start_context(cwd, msg)
+
+    _journal_record(cwd, "session_start", {"host": host, "markers": markers}, critical=False)
+    extra: dict[str, Any] = {
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": msg,
+        }
+    }
+    if host == "gemini":
+        extra["systemMessage"] = msg
+    return _allow(host, extra=extra)
+
+
+def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, Any]) -> int:
+    tool_name = str(payload.get("tool_name") or "")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+
+    def _deny(reason: str) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "pre_edit", "tool": tool_name, "decision": "deny", "reason": reason},
+            critical=(enforcement == "block"),
+        )
+        return _deny_or_warn(host, enforcement, reason)
+
+    def _ok(reason: str | None = None) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "pre_edit", "tool": tool_name, "decision": "allow", "reason": reason},
+            critical=False,
+        )
+        return _allow(host, reason=reason)
+
+    if tool_name in WRITE_TOOLS:
+        raw_path = (
+            tool_input.get("file_path")
+            or tool_input.get("path")
+            or tool_input.get("target_file")
+            or ""
+        )
+        rel = _normalize_rel_path(cwd, str(raw_path))
+        if rel is None:
+            return _deny(f"Blocked write outside workspace: '{raw_path}'")
+        if _is_bootstrap_path(rel):
+            return _ok(f"bootstrap allow: {rel}")
+
+        if not (cwd / "plan.json").is_file():
+            return _deny(f"Blocked write to '{rel}': plan.json missing")
+
+        ok, allowed_files, err = _load_plan_allowed_files(cwd)
+        if not ok:
+            return _deny(f"Blocked write to '{rel}': invalid plan.json ({err})")
+        if rel not in allowed_files:
+            return _deny(f"Blocked write to '{rel}': not in plan.json tasks[*].files_touched")
+        return _ok(f"allowed by plan.json: {rel}")
+
+    if tool_name in SHELL_TOOLS:
+        cmd = str(tool_input.get("command") or "").strip()
+        if not cmd:
+            return _ok()
+        if _is_destructive_command(cmd):
+            return _deny(f"Blocked destructive shell command: '{cmd}'")
+
+        has_compound = any(tok in cmd for tok in FORBIDDEN_COMPOUND_TOKENS)
+        if not has_compound:
+            try:
+                raw_tokens = _strip_env_and_rtk(shlex.split(cmd))
+                if _is_orchestrator_proxy_cmd(raw_tokens):
+                    return _ok("orchestrator proxy allow")
+            except ValueError:
+                pass
+
+        if (cwd / "plan.json").is_file():
+            ok, _, err = _load_plan_allowed_files(cwd)
+            if not ok:
+                return _deny(f"Blocked shell command: invalid plan.json ({err})")
+            return _ok()
+
+        if has_compound:
+            return _deny("Blocked shell command without plan.json: compound operator or redirection forbidden")
+        try:
+            tokens = _strip_env_and_rtk(shlex.split(cmd))
+        except ValueError as exc:
+            return _deny(f"Blocked shell command without plan.json: malformed quoting ({exc})")
+
+        if _is_safe_recon_command(tokens):
+            return _ok("recon shell allow")
+
+        head = tokens[0] if tokens else cmd
+        return _deny(f"Blocked shell command '{head}' before plan.json exists")
+
+    return _ok()
+
+
+def _handle_post_edit(host: str, cwd: Path) -> int:
+    violations: list[str] = []
+    if (cwd / "plan.json").is_file():
+        ok, allowed_files, _ = _load_plan_allowed_files(cwd)
+        dirty = _git_dirty_files(cwd)
+        if ok and dirty is not None:
+            violations = sorted(f for f in dirty if not _is_bootstrap_path(f) and f not in allowed_files)
+            if violations:
+                print(
+                    f"[hook_bridge:post_edit] files outside plan.json: {', '.join(violations)}",
+                    file=sys.stderr,
+                )
+    _journal_record(
+        cwd,
+        "hook_decision",
+        {"host": host, "event": "post_edit", "decision": "allow", "violations": violations},
+        critical=False,
+    )
+    return _allow(host)
+
+
+def _handle_post_turn(host: str, enforcement: str, cwd: Path, payload: dict[str, Any]) -> int:
+    def _ok(reason: str | None = None) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "post_turn", "decision": "allow", "reason": reason},
+            critical=False,
+        )
+        return _allow(host, reason=reason)
+
+    def _deny(reason: str) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "post_turn", "decision": "deny", "reason": reason},
+            critical=(enforcement == "block"),
+        )
+        return _deny_or_warn(host, enforcement, reason)
+
+    if payload.get("stop_hook_active"):
+        return _ok("stop_hook_active guard")
+
+    dirty = _git_dirty_files(cwd)
+    if dirty is None:
+        return _ok()
+
+    non_bootstrap = {f for f in dirty if not _is_bootstrap_path(f)}
+    if not non_bootstrap:
+        return _ok("clean or bootstrap-only changes")
+
+    if (cwd / "plan.json").is_file():
+        ok, allowed_files, err = _load_plan_allowed_files(cwd)
+        if not ok:
+            return _deny(f"Blocked turn: invalid plan.json ({err})")
+        violations = sorted(non_bootstrap - allowed_files)
+        if violations:
+            return _deny(
+                f"Blocked turn: files modified outside plan.json tasks[*].files_touched: {', '.join(violations)}"
+            )
+        return _ok("working tree matches plan.json")
+
+    if (cwd / "memory.md").is_file():
+        return _ok("yani-engine memory.md session")
+
+    return _deny(
+        f"Blocked turn: uncommitted/untracked files without plan.json: {', '.join(sorted(non_bootstrap))}"
+    )
+
+
+def _handle_pre_compact(host: str, cwd: Path) -> int:
+    markers = [m for m in ("plan.json", "memory.md", ".yani") if (cwd / m).exists()]
+    if markers:
+        snapshot: dict[str, Any] = {
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "markers": markers,
+        }
+        if (cwd / "plan.json").is_file():
+            ok, allowed_files, _ = _load_plan_allowed_files(cwd)
+            snapshot["plan_valid"] = ok
+            snapshot["files_touched"] = sorted(allowed_files)
+        tmp_path: Path | None = None
+        try:
+            out_dir = cwd / ".yani"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            dest = out_dir / "last_compact_snapshot.json"
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=out_dir,
+                prefix=".last_compact_snapshot.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(json.dumps(snapshot, indent=2))
+            os.replace(tmp_path, dest)
+            print("[hook_bridge:pre_compact] saved state snapshot", file=sys.stderr)
+            _journal_record(cwd, "checkpoint", snapshot, critical=True)
+        except Exception as exc:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            print(f"[hook_bridge:pre_compact] snapshot write failed: {exc}", file=sys.stderr)
+    return _allow(host)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="yani-engine multi-host hook bridge")
+    parser.add_argument("--host", choices=["gemini", "claude"], required=True)
+    parser.add_argument(
+        "--event",
+        choices=["session_start", "pre_edit", "post_edit", "post_turn", "pre_compact"],
+        required=True,
+    )
+    args = parser.parse_args()
+
+    raw_stdin = sys.stdin.read()
+    payload: dict[str, Any] = {}
+    if raw_stdin.strip():
+        try:
+            parsed = json.loads(raw_stdin)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError as exc:
+            print(f"[hook_bridge] malformed stdin JSON: {exc}", file=sys.stderr)
+
+    cwd_raw = payload.get("cwd") or os.getcwd()
+    cwd = Path(str(cwd_raw)).resolve()
+    enforcement = _resolve_enforcement(cwd)
+
+    if enforcement == "off":
+        return _allow(args.host)
+    if not _is_yani_project(cwd):
+        return _allow(args.host, reason="non-yani workspace: enforcement skipped")
+
+    handlers = {
+        "session_start": lambda: _handle_session_start(args.host, cwd),
+        "pre_edit": lambda: _handle_pre_edit(args.host, enforcement, cwd, payload),
+        "post_edit": lambda: _handle_post_edit(args.host, cwd),
+        "post_turn": lambda: _handle_post_turn(args.host, enforcement, cwd, payload),
+        "pre_compact": lambda: _handle_pre_compact(args.host, cwd),
+    }
+    try:
+        return handlers[args.event]()
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        if enforcement == "block":
+            return _deny_or_warn(args.host, enforcement, f"hook_bridge internal error: {exc}")
+        if enforcement == "warn":
+            print(f"[WARN] hook_bridge internal error: {exc}", file=sys.stderr)
+        return _allow(args.host)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

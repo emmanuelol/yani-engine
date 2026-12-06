@@ -1,0 +1,70 @@
+{
+  "description": "Gemini CLI hooks for yani-engine deterministic plan.json and diff enforcement",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "yani-session-start",
+            "type": "command",
+            "command": "python3 \"${extensionPath}/skills/yani-skill/scripts/hook_bridge.py\" --host gemini --event session_start",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "matcher": "write_file|replace|edit_file|run_shell_command",
+        "hooks": [
+          {
+            "name": "yani-pre-edit",
+            "type": "command",
+            "command": "python3 \"${extensionPath}/skills/yani-skill/scripts/hook_bridge.py\" --host gemini --event pre_edit",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "write_file|replace|edit_file|run_shell_command",
+        "hooks": [
+          {
+            "name": "yani-post-edit",
+            "type": "command",
+            "command": "python3 \"${extensionPath}/skills/yani-skill/scripts/hook_bridge.py\" --host gemini --event post_edit",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "yani-post-turn",
+            "type": "command",
+            "command": "python3 \"${extensionPath}/skills/yani-skill/scripts/hook_bridge.py\" --host gemini --event post_turn",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "PreCompress": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "yani-pre-compact",
+            "type": "command",
+            "command": "python3 \"${extensionPath}/skills/yani-skill/scripts/hook_bridge.py\" --host gemini --event pre_compact",
+            "timeout": 10000
+          }
+        ]
+      }
+    ]
+  }
+}

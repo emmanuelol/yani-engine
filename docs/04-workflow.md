@@ -31,8 +31,8 @@ When running `/yani-engine execute`, tasks are dynamically scheduled into parall
 When invoking `/yani-skill` (or `/yani-engine:yani-skill`), the execution follows an evidence-based, four-phase lifecycle:
 1. **Recon & Convention Mining**: Executes `cochange.py` on target files to compute historical commit coupling and verify reproducibility via `verify_evidence.py`. High ratios establish hard `convention_guards`.
 2. **Atomic Planning**: Generates `plan.json` and runs `validate_plan.py` to ensure schema validity and non-overlapping `files_touched`. Pauses for explicit human confirmation.
-3. **Test-Driven Execution (TDA)**: Creates an isolated temporal branch (`yani/T-XX`), writes failing tests first, and implements changes.
-4. **Deterministic Audit**: Executes `diff_audit.py` comparing the working tree to the base branch and asserting all `--expect` convention guards were satisfied before prompting for human commit authorization.
+3. **Test-Driven Execution (TDA)**: Creates an isolated temporal branch (`yani/T-XX`), writes failing tests first, and implements changes. In Claude Code / Gemini CLI plugin hosts, `hook_bridge.py` enforces `plan.json` write scope only in workspaces with `.yani/`, `memory.md`, or `plan.json` markers.
+4. **Deterministic Audit**: Executes `diff_audit.py` comparing `base...HEAD` plus the working tree (staged, unstaged, untracked, and renamed files) and asserting all `--expect` convention guards were satisfied before prompting for human commit authorization.
 
 ## 5. Communication & Optimization
 ### Caveman Integration & Token Bleed Envelope

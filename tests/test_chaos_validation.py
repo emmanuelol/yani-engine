@@ -12,18 +12,21 @@ def mock_env_and_gui():
 
 @pytest.mark.asyncio
 async def test_schema_compliant_wave_resolution(tmp_path):
+    original_cwd = os.getcwd()
     os.chdir(tmp_path)
-    
-    # Write canonical memory-schema.md format
-    with open("memory.md", "w") as f:
-        f.write("## Task Registry\n")
-        f.write("| Task ID | Title | Type | Status | Owner | Depends On | Session | Checkpoint |\n")
-        f.write("| T-001 | A | change | pending | — | none | — | none |\n")
-        f.write("| T-002 | B | change | pending | — | T-001 | — | none |\n")
-        
-    planner = WavePlanner()
-    waves = await planner.get_pending_waves()
-    
-    assert len(waves) == 2
-    assert waves[0][0]['id'] == "T-001"
-    assert waves[1][0]['id'] == "T-002"
+    try:
+        # Write canonical memory-schema.md format
+        with open("memory.md", "w") as f:
+            f.write("## Task Registry\n")
+            f.write("| Task ID | Title | Type | Status | Owner | Depends On | Session | Checkpoint |\n")
+            f.write("| T-001 | A | change | pending | — | none | — | none |\n")
+            f.write("| T-002 | B | change | pending | — | T-001 | — | none |\n")
+
+        planner = WavePlanner()
+        waves = await planner.get_pending_waves()
+
+        assert len(waves) == 2
+        assert waves[0][0]['id'] == "T-001"
+        assert waves[1][0]['id'] == "T-002"
+    finally:
+        os.chdir(original_cwd)

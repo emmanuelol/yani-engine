@@ -1,59 +1,146 @@
 #!/usr/bin/env bash
-# yani-engine Automated Global Installer 🐩
+# yani-engine Multi-Host Installer (agy, Gemini CLI, Claude Code, Docker Test)
 
-set -e
+set -euo pipefail
 
-echo "🐩 Preparing the yani-engine global environment..."
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-PLUGIN_DIR="$HOME/.gemini/config/plugins/yani-engine"
+DO_AGY=false
+DO_GEMINI_EXT=false
+DO_GEMINI_SKILLS=false
+DO_CLAUDE_PLUGIN=false
+DO_DOCKER_TEST=false
 
-# 1. Clean previous installation
-if [ -d "$PLUGIN_DIR" ]; then
-    echo "🧹 Removing previous global installation..."
-    rm -rf "$PLUGIN_DIR"
+usage() {
+    cat <<'EOF'
+Usage: ./install.sh [OPTIONS]
+
+Install yani-engine for one or more hosts. With no flags, defaults to --agy.
+
+Options:
+  --agy                 Install globally as Antigravity (agy) plugin + build yani-base:latest
+  --gemini-extension    Validate and link repository as a Gemini CLI extension
+  --gemini-skill-only   Install portable skills into ~/.gemini/skills/ without global hooks/MCPs
+  --claude-plugin       Build & validate Ruta B Claude Code bundle (claude-plugin/) and install
+  --docker-test         Build yani-engine:test (Dockerfile.test) and run full validation suite
+  -h, --help            Show this help message
+EOF
+}
+
+if [ $# -eq 0 ]; then
+    DO_AGY=true
+else
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --agy) DO_AGY=true ;;
+            --gemini-extension) DO_GEMINI_EXT=true ;;
+            --gemini-skill-only) DO_GEMINI_SKILLS=true ;;
+            --claude-plugin) DO_CLAUDE_PLUGIN=true ;;
+            --docker-test) DO_DOCKER_TEST=true ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        esac
+        shift
+    done
 fi
 
-echo "📂 Creating global plugin directory at $PLUGIN_DIR..."
-mkdir -p "$PLUGIN_DIR"
+install_agy() {
+    echo "🐩 Installing yani-engine globally for Antigravity (agy)..."
+    local PLUGIN_DIR="$HOME/.gemini/config/plugins/yani-engine"
 
-# 2. Copy source files (excluding unwanted directories)
-echo "📦 Copying files to global plugin directory..."
-rsync -av --exclude='.git' --exclude='.venv' --exclude='.yani' --exclude='__pycache__' ./ "$PLUGIN_DIR/"
+    if [ -d "$PLUGIN_DIR" ]; then
+        echo "🧹 Removing previous global installation..."
+        rm -rf "$PLUGIN_DIR"
+    fi
 
-# 3. Create the Virtual Environment natively in the global directory using uv
-echo "⚡ Creating virtual environment using uv..."
-cd "$PLUGIN_DIR"
-if ! command -v uv &> /dev/null; then
-    echo "❌ Error: uv is not installed. Please install uv (e.g. 'curl -LsSf https://astral.sh/uv/install.sh | sh') and try again."
-    exit 1
-fi
-uv venv .venv
-source .venv/bin/activate
+    mkdir -p "$PLUGIN_DIR"
+    rsync -av \
+        --exclude='.git' \
+        --exclude='.venv' \
+        --exclude='.venv*' \
+        --exclude='.yani' \
+        --exclude='__pycache__' \
+        --exclude='claude-plugin' \
+        "$REPO_DIR/" "$PLUGIN_DIR/"
 
-# 4. Install Dependencies
-echo "📜 Installing dependencies using uv..."
-uv pip install -r requirements.txt
+    if ! command -v uv >/dev/null 2>&1; then
+        echo "❌ Error: uv is not installed. Install uv (https://astral.sh/uv/install.sh) and retry." >&2
+        exit 1
+    fi
 
-# 5. Make sub-tools executable (e.g., RTK and run_yani.sh)
-if [ -f "bin/rtk" ]; then
-    echo "⚙️ Granting execution permissions to RTK..."
-    chmod +x bin/rtk
-fi
-chmod +x run_yani.sh
+    (
+        cd "$PLUGIN_DIR"
+        uv venv .venv
+        # shellcheck disable=SC1091
+        source .venv/bin/activate
+        uv pip install -r requirements.txt
+        [ -f "bin/rtk" ] && chmod +x bin/rtk
+        chmod +x run_yani.sh
+    )
 
-# 6. Initialize the Agent Workspace locally (for the repo we ran this from, optional)
-cd - > /dev/null
-if [ ! -d ".yani" ]; then
-    echo "🏗️ Initializing local .yani workspace directories..."
-    mkdir -p .yani/tmp
-    mkdir -p .yani/checkpoints
-    mkdir -p .yani/rollbacks
-fi
+    if [ ! -d "$REPO_DIR/.yani" ]; then
+        mkdir -p "$REPO_DIR/.yani/tmp" "$REPO_DIR/.yani/checkpoints" "$REPO_DIR/.yani/rollbacks"
+    fi
 
-echo ""
-echo "🐳 Building Docker Base Image..."
-docker build -t yani-base:latest .
+    echo "🐳 Building Docker Base Image (yani-base:latest)..."
+    docker build -t yani-base:latest "$REPO_DIR"
+    echo "✨ Antigravity (agy) installation complete."
+}
 
-echo ""
-echo "✨ yani-engine global installation complete! 🐩"
-echo "The plugin is now globally available to Antigravity."
+install_gemini_extension() {
+    echo "💎 Linking yani-engine as Gemini CLI extension..."
+    if ! command -v gemini >/dev/null 2>&1; then
+        echo "❌ Error: gemini CLI not found in PATH." >&2
+        exit 1
+    fi
+    gemini extensions validate "$REPO_DIR"
+    gemini extensions link "$REPO_DIR" --consent
+    echo "✨ Gemini CLI extension linked."
+}
+
+install_gemini_skills_only() {
+    echo "🧩 Installing portable yani-engine skills into ~/.gemini/skills/..."
+    local TARGET_DIR="$HOME/.gemini/skills"
+    mkdir -p "$TARGET_DIR"
+    for skill_dir in "$REPO_DIR"/skills/*/; do
+        local name
+        name="$(basename "$skill_dir")"
+        rm -rf "${TARGET_DIR:?}/$name"
+        cp -R "$skill_dir" "$TARGET_DIR/$name"
+    done
+    echo "✨ Installed skills into $TARGET_DIR."
+}
+
+install_claude_plugin() {
+    echo "🤖 Building & validating Ruta B Claude Code plugin bundle..."
+    python3 "$REPO_DIR/scripts/build_claude_bundle.py"
+    python3 "$REPO_DIR/scripts/build_claude_bundle.py" --check
+
+    if command -v claude >/dev/null 2>&1; then
+        claude plugin validate "$REPO_DIR" --strict
+        claude plugin validate "$REPO_DIR/claude-plugin" --strict
+        echo "Run inside Claude Code to enable:"
+        echo "  /plugin marketplace add $REPO_DIR"
+        echo "  /plugin install yani-engine@yani-engine-marketplace"
+    else
+        echo "ℹ️  claude CLI not found on host; bundle built & checked. Validate with --docker-test."
+    fi
+}
+
+run_docker_test() {
+    echo "🧪 Building yani-engine:test (Dockerfile.test) and running full validation suite..."
+    docker build -f "$REPO_DIR/Dockerfile.test" -t yani-engine:test "$REPO_DIR"
+    docker run --rm -v "$REPO_DIR:/workspace" yani-engine:test python3 /workspace/scripts/check_deps_parity.py
+    docker run --rm -v "$REPO_DIR:/workspace" yani-engine:test python3 /workspace/scripts/build_claude_bundle.py --check
+    docker run --rm -v "$REPO_DIR:/workspace" yani-engine:test claude plugin validate /workspace --strict
+    docker run --rm -v "$REPO_DIR:/workspace" yani-engine:test claude plugin validate /workspace/claude-plugin --strict
+    docker run --rm -v "$REPO_DIR:/workspace" yani-engine:test pytest -q
+    echo "✨ Docker test & multi-host validation passed."
+}
+
+if [ "$DO_AGY" = true ]; then install_agy; fi
+if [ "$DO_GEMINI_EXT" = true ]; then install_gemini_extension; fi
+if [ "$DO_GEMINI_SKILLS" = true ]; then install_gemini_skills_only; fi
+if [ "$DO_CLAUDE_PLUGIN" = true ]; then install_claude_plugin; fi
+if [ "$DO_DOCKER_TEST" = true ]; then run_docker_test; fi
+exit 0

@@ -1,8 +1,10 @@
-import sys
-import os
-import inspect
 import asyncio
 import hashlib
+import os
+import signal
+import socket
+import subprocess
+import sys
 from dotenv import load_dotenv
 import argparse
 import subprocess
@@ -74,6 +76,7 @@ class LLMOrchestrator:
         self.mcp_sessions = {}
         self.mcp_locks = {}
         self._shutdown_lock = asyncio.Lock()
+        self._signal_tasks: set[asyncio.Task] = set()
 
         # Inject providers securely from the app config
         self.providers = config.providers
@@ -100,9 +103,15 @@ class LLMOrchestrator:
             self.budget_manager.budget_limit = kwargs["budget_limit"]
             self.budget_manager.shutdown_threshold = int(self.budget_manager.budget_limit * (self.budget_manager.threshold_pct / 100.0))
 
-        # Sub-components: extracted execution and prompt logic
         from yani_engine.core.agent_loop import AgentRunner
+        from yani_engine.core.journal import AsyncSessionJournal
         from yani_engine.core.prompt_builder import PromptBuilder
+        self.journal = AsyncSessionJournal(
+            os.getcwd(),
+            enabled=getattr(config, "journal_enabled", True),
+            max_blob_mb=getattr(config, "journal_max_blob_mb", 50),
+        )
+        self.active_session_id: str | None = None
         self.agent_runner = AgentRunner(self)
         self.prompt_builder = PromptBuilder(self)
 
@@ -121,6 +130,7 @@ class LLMOrchestrator:
         "report":  {"read_file", "execute_bash", "update_task_registry_row"},
         "audit":   {"read_file", "read_code_block", "execute_bash", "register_task_batch", "update_task_registry_row", "codegraph_*", "context7_*"},
         "resume":  {"read_file", "execute_bash"},
+        "pause":   {"read_file", "execute_bash"},
         "update-docs": {"read_file", "execute_bash", "codegraph_*", "context7_*"}
     }
 
@@ -142,14 +152,17 @@ class LLMOrchestrator:
             
         return filtered
 
-    async def _graceful_shutdown(self, task_id: str = None):
+    async def _graceful_shutdown(self, task_id: str = None, reason: str = "budget"):
         if not hasattr(self, "_shutdown_lock"):
             self._shutdown_lock = asyncio.Lock()
         async with self._shutdown_lock:
             if getattr(self, "_is_shutting_down", False):
                 return
             self._is_shutting_down = True
-            print("CRITICAL: Budget Exhausted. Initiating Graceful Shutdown Sequence...")
+            if reason == "budget":
+                print("CRITICAL: Budget Exhausted. Initiating Graceful Shutdown Sequence...")
+            else:
+                print(f"CRITICAL: Shutdown requested ({reason}). Initiating Graceful Shutdown Sequence...")
             
             # 1. Update task statuses safely via the state manager
             state = TaskRegistryState()
@@ -161,8 +174,9 @@ class LLMOrchestrator:
                     interrupted_ids.append(tid)
             await flush_task_registry()
 
+            outcome = f"interrupted-{reason}"
             # 2. Build the summary string
-            summary = f"## Session Handoff Summary\n- Outcome: interrupted-budget\n"
+            summary = f"## Session Handoff Summary\n- Outcome: {outcome}\n"
             if task_id:
                 summary += f"- Interrupted Task: {task_id}\n"
             elif interrupted_ids:
@@ -171,14 +185,46 @@ class LLMOrchestrator:
             
             # 3. Dispatch to the async-safe state writer
             await append_handoff_summary(summary)
-            
+
+            # 4. Persist durable handoff + pause in .yani/journal/
+            if getattr(self, "journal", None) is not None:
+                sid = getattr(self, "active_session_id", None) or "S-shutdown"
+                payload = {
+                    "host": "engine",
+                    "mode": "autonomous",
+                    "pid": os.getpid(),
+                    "hostname": socket.gethostname(),
+                    "task_id": task_id,
+                    "interrupted_tasks": interrupted_ids,
+                    "next_scope": "Resume interrupted tasks",
+                    "outcome": outcome,
+                }
+                await self.journal.append_event(sid, "handoff", payload, critical=True)
+                await self.journal.append_event(sid, "pause", payload, critical=True)
+                await self.journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(sid, {}).update(
+                        {
+                            "session_id": sid,
+                            "status": "interrupted",
+                            "host": "engine",
+                            "mode": "autonomous",
+                            "pid": os.getpid(),
+                            "hostname": socket.gethostname(),
+                            "last_task": task_id or (interrupted_ids[0] if interrupted_ids else None),
+                            "next_scope": "Resume interrupted tasks",
+                        }
+                    )
+                )
+
             await _teardown_warm_sandbox()
             print("Graceful Shutdown Sequence Complete. State preserved in memory.md.")
 
     async def run(self, command: str, args: list):
-        if command in ["iterate", "audit", "start"] and not getattr(config, "model_overridden", False):
+        if getattr(config, "model_overridden", False) and getattr(config, "model", None):
+            self.model = config.model
+        elif command in ["iterate", "audit", "start"]:
             self.model = config.model_heavy
-        elif not getattr(config, "model_overridden", False):
+        else:
             self.model = config.model_fast
         print(f"yani-engine running command: {command}")
 
@@ -200,15 +246,18 @@ class LLMOrchestrator:
             command = "execute"
 
         # Skip MCP initialization for commands that do not need structural code analysis or semantic search
-        if command not in ("status", "rollback", "report"):
+        if command not in ("status", "rollback", "report", "pause"):
             from yani_engine.core.mcp_manager import connect_mcp
             await connect_mcp(self)
 
-        try:
+        async def _dispatch() -> None:
             async with trace_span("command.execute", {"command.name": command}):
                 if command == "rollback":
                     from yani_engine.commands.handlers import handle_rollback
                     await handle_rollback(self, args)
+                elif command == "pause":
+                    from yani_engine.commands.handlers import handle_pause
+                    await handle_pause(self, args)
                 elif command == "execute":
                     from yani_engine.core.executor import WaveExecutor
                     await WaveExecutor(self).execute_pending_waves(args)
@@ -232,9 +281,56 @@ class LLMOrchestrator:
                     await handle_start(self, args)
                 else:
                     print(f"Error: Unknown command '{command}'")
+
+        main_task = asyncio.create_task(_dispatch())
+
+        async def _on_signal(sig_name: str) -> None:
+            await self._graceful_shutdown(reason=f"signal:{sig_name}")
+            if not main_task.done():
+                main_task.cancel()
+
+        def _schedule_signal(sig_name: str) -> None:
+            t = asyncio.create_task(_on_signal(sig_name))
+            self._signal_tasks.add(t)
+            t.add_done_callback(self._signal_tasks.discard)
+
+        installed_signals: list[signal.Signals] = []
+        try:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    loop.add_signal_handler(sig, lambda s=sig: _schedule_signal(s.name))
+                    installed_signals.append(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+        except RuntimeError:
+            pass
+
+        try:
+            await main_task
+        except asyncio.CancelledError:
+            pass
         finally:
+            try:
+                loop = asyncio.get_running_loop()
+                for sig in installed_signals:
+                    try:
+                        loop.remove_signal_handler(sig)
+                    except (NotImplementedError, RuntimeError, ValueError):
+                        pass
+            except RuntimeError:
+                pass
+
+            if self._signal_tasks:
+                await asyncio.gather(*list(self._signal_tasks), return_exceptions=True)
+
             from yani_engine.core.sandbox import _teardown_warm_sandbox
             from yani_engine.core.archiver import archive_stale_sessions
+            from yani_engine.core.telemetry import bind_journal_session
+
+            if getattr(self, "journal", None) is not None:
+                await self.journal.flush()
+            bind_journal_session(None, None)
 
             await _teardown_warm_sandbox()
             if command not in ["status", "report"]:

@@ -6,7 +6,8 @@ from yani_engine.core.config import config
 
 async def main_async():
     parser = argparse.ArgumentParser(description="yani-engine CLI")
-    parser.add_argument("command", choices=["start", "execute", "resume", "report", "rollback", "update-docs", "audit", "iterate", "status"])
+    parser.add_argument("command", choices=["start", "execute", "resume", "pause", "report", "rollback", "update-docs", "audit", "iterate", "status"])
+    parser.add_argument("--provider", choices=["auto", "gemini", "anthropic", "agy", "local"], help="LLM provider override")
     parser.add_argument("--model", help="Model override")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose mode")
     parser.add_argument("--trace", action="store_true", help="Enable OpenTelemetry tracing")
@@ -18,7 +19,10 @@ async def main_async():
     args, unknown = parser.parse_known_args()
 
     # Hydrate the global config singleton with CLI overrides
-    if args.model: config.model = args.model
+    if args.provider: config.provider = args.provider
+    if args.model:
+        config.model = args.model
+        config.model_overridden = True
     if args.verbose: config.verbose = args.verbose
     if args.trace: config.enable_telemetry = True
     if args.otlp_endpoint: config.otlp_endpoint = args.otlp_endpoint

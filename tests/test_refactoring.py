@@ -11,8 +11,9 @@ class MockLLMProvider(AbstractLLMProvider):
         self.session_created = False
         self.messages_sent = []
         
-    async def create_chat_session(self, model_name: str, tools: list) -> any:
+    async def create_chat_session(self, model_name: str, tools: list, system_instruction: str | None = None) -> any:
         self.session_created = True
+        self.last_system_instruction = system_instruction
         return {"mock_session": True}
         
     async def send_message(self, session: any, payload: str | list) -> any:
@@ -26,13 +27,13 @@ class MockLLMProvider(AbstractLLMProvider):
     def parse_tool_calls(self, response: any) -> list:
         return []
         
-    def format_tool_response(self, tool_name: str, result: str) -> any:
+    def format_tool_response(self, tool_name: str, result: str, call_id: str = None) -> any:
         return Part.from_function_response(name=tool_name, response={"result": result})
         
-    def format_tool_error(self, tool_name: str, error: str) -> any:
+    def format_tool_error(self, tool_name: str, error: str, call_id: str = None) -> any:
         return Part.from_function_response(name=tool_name, response={"error": error})
 
-    def prune_history(self, session: any, max_turns: int) -> tuple[any, bool]:
+    async def prune_history(self, session: any, max_turns: int) -> tuple[any, bool]:
         return session, False
 
 from yani_engine.core.state import TaskRegistryState, update_task_registry_row, flush_task_registry
