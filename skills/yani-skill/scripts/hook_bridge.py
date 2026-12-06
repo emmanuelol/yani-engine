@@ -24,6 +24,14 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    import journal  # type: ignore
+except Exception:  # pragma: no cover - defensive fallback
+    journal = None
+
 WRITE_TOOLS = {
     "write_file",
     "replace",
@@ -85,6 +93,8 @@ SAFE_RECON_SCRIPTS = {
     "diff_audit.py",
     "validate_tape.py",
     "check_deps_parity.py",
+    "save_plan.py",
+    "resume_session.py",
 }
 FIND_MUTATING_FLAGS = {
     "-delete",
@@ -168,6 +178,28 @@ def _deny_or_warn(host: str, enforcement: str, reason: str) -> int:
 
 def _is_yani_project(cwd: Path) -> bool:
     return any((cwd / m).exists() for m in (".yani", "memory.md", "plan.json"))
+
+
+def _journal_record(
+    cwd: Path,
+    event: str,
+    data: dict[str, Any],
+    *,
+    critical: bool = False,
+    session_id: str | None = None,
+) -> None:
+    """Best-effort journal append; never raises or alters gate decisions."""
+    if journal is None or not _is_yani_project(cwd):
+        return
+    try:
+        sid = (
+            session_id
+            or os.environ.get("YANI_SESSION_ID", "").strip()
+            or f"S-hook-{cwd.name or 'ws'}"
+        )
+        journal.append_event(cwd, sid, event, data, critical=critical)
+    except Exception as exc:
+        print(f"[hook_bridge:journal] best-effort write failed: {exc}", file=sys.stderr)
 
 
 def _is_bootstrap_path(rel_posix: str) -> bool:
@@ -376,6 +408,44 @@ def _handle_session_start(host: str, cwd: Path) -> int:
     if not markers:
         return _allow(host)
     msg = f"yani-engine harness active in {cwd.name} (markers: {', '.join(markers)})."
+
+    if journal is not None and (cwd / ".yani" / "journal").is_dir():
+        try:
+            idx = journal.read_index(cwd)
+            sessions = idx.get("sessions", {})
+            resumable: list[tuple[str, dict[str, Any], str]] = []
+            for sid, entry in sessions.items():
+                eff = journal.detect_session_status(entry)
+                if eff in ("paused", "interrupted"):
+                    resumable.append((sid, entry, eff))
+            if resumable:
+                sid, entry, eff = max(resumable, key=lambda item: str(item[1].get("last_ts") or ""))
+                drift_parts: list[str] = []
+                saved_head = entry.get("git_head")
+                saved_branch = entry.get("branch")
+                try:
+                    rh = subprocess.run(["git", "-C", str(cwd), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=3)
+                    rb = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=3)
+                    curr_head = rh.stdout.strip() if rh.returncode == 0 else None
+                    curr_branch = rb.stdout.strip() if rb.returncode == 0 else None
+                    if saved_branch and curr_branch and saved_branch != curr_branch:
+                        drift_parts.append(f"branch {saved_branch}->{curr_branch}")
+                    if saved_head and curr_head and saved_head != curr_head:
+                        drift_parts.append(f"head {str(saved_head)[:7]}->{curr_head[:7]}")
+                except Exception:
+                    pass
+                drift_note = f"; git_drift: {', '.join(drift_parts)}" if drift_parts else ""
+                msg += (
+                    f" Resumable session {sid} ({eff}): "
+                    f"last_task={entry.get('last_task') or 'none'}, "
+                    f"last_phase={entry.get('last_phase') or 'none'}, "
+                    f"next_scope={entry.get('next_scope') or 'Continue active plan'}"
+                    f"{drift_note}."
+                )
+        except Exception as exc:
+            print(f"[hook_bridge:session_start] journal read failed: {exc}", file=sys.stderr)
+
+    _journal_record(cwd, "session_start", {"host": host, "markers": markers}, critical=False)
     return _allow(
         host,
         extra={
@@ -393,6 +463,24 @@ def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, 
     if not isinstance(tool_input, dict):
         tool_input = {}
 
+    def _deny(reason: str) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "pre_edit", "tool": tool_name, "decision": "deny", "reason": reason},
+            critical=(enforcement == "block"),
+        )
+        return _deny_or_warn(host, enforcement, reason)
+
+    def _ok(reason: str | None = None) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "pre_edit", "tool": tool_name, "decision": "allow", "reason": reason},
+            critical=False,
+        )
+        return _allow(host, reason=reason)
+
     if tool_name in WRITE_TOOLS:
         raw_path = (
             tool_input.get("file_path")
@@ -402,75 +490,60 @@ def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, 
         )
         rel = _normalize_rel_path(cwd, str(raw_path))
         if rel is None:
-            return _deny_or_warn(host, enforcement, f"Blocked write outside workspace: '{raw_path}'")
+            return _deny(f"Blocked write outside workspace: '{raw_path}'")
         if _is_bootstrap_path(rel):
-            return _allow(host, reason=f"bootstrap allow: {rel}")
+            return _ok(f"bootstrap allow: {rel}")
 
         if not (cwd / "plan.json").is_file():
-            return _deny_or_warn(host, enforcement, f"Blocked write to '{rel}': plan.json missing")
+            return _deny(f"Blocked write to '{rel}': plan.json missing")
 
         ok, allowed_files, err = _load_plan_allowed_files(cwd)
         if not ok:
-            return _deny_or_warn(host, enforcement, f"Blocked write to '{rel}': invalid plan.json ({err})")
+            return _deny(f"Blocked write to '{rel}': invalid plan.json ({err})")
         if rel not in allowed_files:
-            return _deny_or_warn(
-                host,
-                enforcement,
-                f"Blocked write to '{rel}': not in plan.json tasks[*].files_touched",
-            )
-        return _allow(host, reason=f"allowed by plan.json: {rel}")
+            return _deny(f"Blocked write to '{rel}': not in plan.json tasks[*].files_touched")
+        return _ok(f"allowed by plan.json: {rel}")
 
     if tool_name in SHELL_TOOLS:
         cmd = str(tool_input.get("command") or "").strip()
         if not cmd:
-            return _allow(host)
+            return _ok()
         if _is_destructive_command(cmd):
-            return _deny_or_warn(host, enforcement, f"Blocked destructive shell command: '{cmd}'")
+            return _deny(f"Blocked destructive shell command: '{cmd}'")
 
         has_compound = any(tok in cmd for tok in FORBIDDEN_COMPOUND_TOKENS)
         if not has_compound:
             try:
                 raw_tokens = _strip_env_and_rtk(shlex.split(cmd))
                 if _is_orchestrator_proxy_cmd(raw_tokens):
-                    return _allow(host, reason="orchestrator proxy allow")
+                    return _ok("orchestrator proxy allow")
             except ValueError:
                 pass
 
         if (cwd / "plan.json").is_file():
             ok, _, err = _load_plan_allowed_files(cwd)
             if not ok:
-                return _deny_or_warn(host, enforcement, f"Blocked shell command: invalid plan.json ({err})")
-            return _allow(host)
+                return _deny(f"Blocked shell command: invalid plan.json ({err})")
+            return _ok()
 
         if has_compound:
-            return _deny_or_warn(
-                host,
-                enforcement,
-                "Blocked shell command without plan.json: compound operator or redirection forbidden",
-            )
+            return _deny("Blocked shell command without plan.json: compound operator or redirection forbidden")
         try:
             tokens = _strip_env_and_rtk(shlex.split(cmd))
         except ValueError as exc:
-            return _deny_or_warn(
-                host,
-                enforcement,
-                f"Blocked shell command without plan.json: malformed quoting ({exc})",
-            )
+            return _deny(f"Blocked shell command without plan.json: malformed quoting ({exc})")
 
         if _is_safe_recon_command(tokens):
-            return _allow(host, reason="recon shell allow")
+            return _ok("recon shell allow")
 
         head = tokens[0] if tokens else cmd
-        return _deny_or_warn(
-            host,
-            enforcement,
-            f"Blocked shell command '{head}' before plan.json exists",
-        )
+        return _deny(f"Blocked shell command '{head}' before plan.json exists")
 
-    return _allow(host)
+    return _ok()
 
 
 def _handle_post_edit(host: str, cwd: Path) -> int:
+    violations: list[str] = []
     if (cwd / "plan.json").is_file():
         ok, allowed_files, _ = _load_plan_allowed_files(cwd)
         dirty = _git_dirty_files(cwd)
@@ -481,41 +554,61 @@ def _handle_post_edit(host: str, cwd: Path) -> int:
                     f"[hook_bridge:post_edit] files outside plan.json: {', '.join(violations)}",
                     file=sys.stderr,
                 )
+    _journal_record(
+        cwd,
+        "hook_decision",
+        {"host": host, "event": "post_edit", "decision": "allow", "violations": violations},
+        critical=False,
+    )
     return _allow(host)
 
 
 def _handle_post_turn(host: str, enforcement: str, cwd: Path, payload: dict[str, Any]) -> int:
+    def _ok(reason: str | None = None) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "post_turn", "decision": "allow", "reason": reason},
+            critical=False,
+        )
+        return _allow(host, reason=reason)
+
+    def _deny(reason: str) -> int:
+        _journal_record(
+            cwd,
+            "hook_decision",
+            {"host": host, "event": "post_turn", "decision": "deny", "reason": reason},
+            critical=(enforcement == "block"),
+        )
+        return _deny_or_warn(host, enforcement, reason)
+
     if payload.get("stop_hook_active"):
-        return _allow(host, reason="stop_hook_active guard")
+        return _ok("stop_hook_active guard")
 
     dirty = _git_dirty_files(cwd)
     if dirty is None:
-        return _allow(host)
+        return _ok()
 
     non_bootstrap = {f for f in dirty if not _is_bootstrap_path(f)}
     if not non_bootstrap:
-        return _allow(host, reason="clean or bootstrap-only changes")
+        return _ok("clean or bootstrap-only changes")
 
     if (cwd / "plan.json").is_file():
         ok, allowed_files, err = _load_plan_allowed_files(cwd)
         if not ok:
-            return _deny_or_warn(host, enforcement, f"Blocked turn: invalid plan.json ({err})")
+            return _deny(f"Blocked turn: invalid plan.json ({err})")
         violations = sorted(non_bootstrap - allowed_files)
         if violations:
-            return _deny_or_warn(
-                host,
-                enforcement,
-                f"Blocked turn: files modified outside plan.json tasks[*].files_touched: {', '.join(violations)}",
+            return _deny(
+                f"Blocked turn: files modified outside plan.json tasks[*].files_touched: {', '.join(violations)}"
             )
-        return _allow(host, reason="working tree matches plan.json")
+        return _ok("working tree matches plan.json")
 
     if (cwd / "memory.md").is_file():
-        return _allow(host, reason="yani-engine memory.md session")
+        return _ok("yani-engine memory.md session")
 
-    return _deny_or_warn(
-        host,
-        enforcement,
-        f"Blocked turn: uncommitted/untracked files without plan.json: {', '.join(sorted(non_bootstrap))}",
+    return _deny(
+        f"Blocked turn: uncommitted/untracked files without plan.json: {', '.join(sorted(non_bootstrap))}"
     )
 
 
@@ -547,6 +640,7 @@ def _handle_pre_compact(host: str, cwd: Path) -> int:
                 tmp_file.write(json.dumps(snapshot, indent=2))
             os.replace(tmp_path, dest)
             print("[hook_bridge:pre_compact] saved state snapshot", file=sys.stderr)
+            _journal_record(cwd, "checkpoint", snapshot, critical=True)
         except Exception as exc:
             if tmp_path is not None and tmp_path.exists():
                 try:

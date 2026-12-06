@@ -491,3 +491,110 @@ def test_hook_bridge_warn_logs_on_crash_and_tomllib_none_fallback(tmp_path, monk
     monkeypatch.setattr(sys, "stderr", stderr_buf2)
     assert mod._resolve_enforcement(tmp_path) == "block"
     assert "tomllib unavailable" in stderr_buf2.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# ADR-003: Best-effort journaling, non-yani gating, host SessionStart, ENOSPC
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["gemini", "claude"])
+def test_hook_bridge_non_yani_never_creates_journal(tmp_path, host):
+    _init_git_repo(tmp_path)
+    r_start = _run_hook(host, "session_start", {"cwd": str(tmp_path)})
+    assert r_start.returncode == 0
+    assert not (tmp_path / ".yani").exists()
+
+
+@pytest.mark.parametrize("host", ["gemini", "claude"])
+def test_hook_bridge_session_start_auto_resume_host_schema(tmp_path, host):
+    _init_git_repo(tmp_path, branch="dev")
+    (tmp_path / ".yani").mkdir()
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    import journal  # type: ignore
+
+    journal.append_event(
+        tmp_path,
+        "S-prev-1",
+        "pause",
+        {"host": "gemini", "next_scope": "Resume T-06", "git_head": "deadbeef", "branch": "old-branch"},
+        critical=True,
+    )
+    journal.update_index(
+        tmp_path,
+        lambda idx: idx["sessions"].setdefault("S-prev-1", {}).update(
+            {
+                "session_id": "S-prev-1",
+                "status": "paused",
+                "host": "gemini",
+                "last_task": "T-05",
+                "last_phase": "audit",
+                "next_scope": "Resume T-06",
+                "git_head": "deadbeef",
+                "branch": "old-branch",
+            }
+        ),
+    )
+
+    res = _run_hook(host, "session_start", {"cwd": str(tmp_path)})
+    assert res.returncode == 0
+    out = json.loads(res.stdout)
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "S-prev-1" in ctx
+    assert "Resume T-06" in ctx
+    assert "git_drift" in ctx.lower() or "drift" in ctx.lower()
+    if host == "gemini":
+        assert out["decision"] == "allow"
+    else:
+        assert "decision" not in out
+
+
+def test_hook_bridge_journal_records_decisions_and_enospc_preserves_deny(tmp_path, monkeypatch):
+    import errno
+    import importlib.util
+    import io
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
+
+    # Pre-plan allow for save_plan.py and resume_session.py
+    for script_name in ("save_plan.py", "resume_session.py"):
+        r_script = _run_hook(
+            "gemini",
+            "pre_edit",
+            {
+                "cwd": str(tmp_path),
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": f"python3 skills/yani-skill/scripts/{script_name} --cwd ."},
+            },
+        )
+        assert json.loads(r_script.stdout)["decision"] == "allow"
+
+    # Simulated ENOSPC in journal must NEVER turn a deny into allow
+    spec = importlib.util.spec_from_file_location("hook_bridge_mod_enospc", HOOK_BRIDGE)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    if mod.journal is not None:
+        monkeypatch.setattr(
+            mod.journal,
+            "append_event",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")),
+        )
+
+    monkeypatch.setattr(sys, "argv", ["hook_bridge.py", "--host", "gemini", "--event", "pre_edit"])
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(json.dumps({"cwd": str(tmp_path), "tool_name": "Write", "tool_input": {"file_path": "src/a.py"}})),
+    )
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+    monkeypatch.setattr(sys, "stderr", stderr_buf)
+
+    rc = mod.main()
+    assert rc == 0
+    assert json.loads(stdout_buf.getvalue())["decision"] == "deny"
