@@ -308,3 +308,68 @@ def test_env_example_includes_journal_and_max_tokens():
     env_text = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
     for key in ("ANTHROPIC_MAX_TOKENS", "JOURNAL_ENABLED", "JOURNAL_MAX_BLOB_MB", "JOURNAL_RETENTION_DAYS"):
         assert key in env_text
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_double_signal_and_cancelled_error_cleanup(tmp_path):
+    import asyncio
+    import signal
+    from yani_engine.core.orchestrator import LLMOrchestrator
+
+    orig = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        _init_git_repo(tmp_path)
+        (tmp_path / "memory.md").write_text(
+            "## Task Registry\n| Task ID | Title | Type | Status | Owner | Depends On | Assigned Session | Checkpoint |\n|---|---|---|---|---|---|---|---|\n",
+            encoding="utf-8",
+        )
+        registered_handlers = {}
+        removed_signals = []
+        loop = asyncio.get_running_loop()
+
+        def fake_add_signal_handler(sig, cb):
+            registered_handlers[sig] = cb
+
+        def fake_remove_signal_handler(sig):
+            removed_signals.append(sig)
+
+        started = asyncio.Event()
+        never_finish = asyncio.Event()
+
+        async def slow_execute(_self, _args):
+            started.set()
+            await never_finish.wait()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_key"}), \
+             patch("yani_engine.core.mcp_manager.connect_mcp", new_callable=AsyncMock), \
+             patch("yani_engine.core.sandbox._teardown_warm_sandbox", new_callable=AsyncMock) as mock_teardown, \
+             patch("yani_engine.core.archiver.archive_stale_sessions", new_callable=AsyncMock), \
+             patch("yani_engine.core.executor.WaveExecutor.execute_pending_waves", slow_execute), \
+             patch.object(loop, "add_signal_handler", side_effect=fake_add_signal_handler), \
+             patch.object(loop, "remove_signal_handler", side_effect=fake_remove_signal_handler):
+            orch = LLMOrchestrator(plugin_dir=".")
+            orch.exit_stack.aclose = AsyncMock()
+            run_task = asyncio.create_task(orch.run("execute", []))
+            await started.wait()
+
+            # Fire SIGTERM and SIGINT back-to-back
+            registered_handlers[signal.SIGTERM]()
+            registered_handlers[signal.SIGINT]()
+
+            await asyncio.wait_for(run_task, timeout=5.0)
+
+        assert signal.SIGTERM in removed_signals
+        assert signal.SIGINT in removed_signals
+        assert mock_teardown.await_count >= 1
+        orch.exit_stack.aclose.assert_awaited_once()
+        # Verify _graceful_shutdown executed only once despite double signal
+        j = AsyncSessionJournal(tmp_path)
+        idx = await j.read_index()
+        handoffs = [
+            e for sid in idx["sessions"] for e in await j.read_events(sid) if e["event"] == "handoff"
+        ]
+        assert len(handoffs) == 1
+        assert orch._signal_tasks == set()
+    finally:
+        os.chdir(orig)

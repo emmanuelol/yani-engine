@@ -76,6 +76,7 @@ class LLMOrchestrator:
         self.mcp_sessions = {}
         self.mcp_locks = {}
         self._shutdown_lock = asyncio.Lock()
+        self._signal_tasks: set[asyncio.Task] = set()
 
         # Inject providers securely from the app config
         self.providers = config.providers
@@ -154,6 +155,7 @@ class LLMOrchestrator:
     async def _graceful_shutdown(self, task_id: str = None, reason: str = "budget"):
         if not hasattr(self, "_shutdown_lock"):
             self._shutdown_lock = asyncio.Lock()
+        self._signal_tasks: set[asyncio.Task] = set()
         async with self._shutdown_lock:
             if getattr(self, "_is_shutting_down", False):
                 return
@@ -288,12 +290,17 @@ class LLMOrchestrator:
             if not main_task.done():
                 main_task.cancel()
 
+        def _schedule_signal(sig_name: str) -> None:
+            t = asyncio.create_task(_on_signal(sig_name))
+            self._signal_tasks.add(t)
+            t.add_done_callback(self._signal_tasks.discard)
+
         installed_signals: list[signal.Signals] = []
         try:
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGTERM, signal.SIGINT):
                 try:
-                    loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(_on_signal(s.name)))
+                    loop.add_signal_handler(sig, lambda s=sig: _schedule_signal(s.name))
                     installed_signals.append(sig)
                 except (NotImplementedError, RuntimeError, ValueError):
                     pass
@@ -314,6 +321,9 @@ class LLMOrchestrator:
                         pass
             except RuntimeError:
                 pass
+
+            if self._signal_tasks:
+                await asyncio.gather(*list(self._signal_tasks), return_exceptions=True)
 
             from yani_engine.core.sandbox import _teardown_warm_sandbox
             from yani_engine.core.archiver import archive_stale_sessions

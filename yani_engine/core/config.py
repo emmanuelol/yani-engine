@@ -2,7 +2,7 @@ import os
 import socket
 from typing import Any, Dict
 
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from yani_engine.core.llm_provider import (
     AbstractLLMProvider,
@@ -71,10 +71,11 @@ class AppConfig(BaseSettings):
     journal_max_blob_mb: int = 50
     journal_retention_days: int = 30
 
-    class Config:
-        env_file = (os.path.expanduser("~/.gemini/config/plugins/yani-engine/.env"), ".env")
-        env_file_encoding = "utf-8"
-        extra = "ignore"
+    model_config = SettingsConfigDict(
+        env_file=(os.path.expanduser("~/.gemini/config/plugins/yani-engine/.env"), ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     def _apply_anthropic_default_models(self) -> None:
         if self.model_fast == DEFAULT_GEMINI_FAST:
