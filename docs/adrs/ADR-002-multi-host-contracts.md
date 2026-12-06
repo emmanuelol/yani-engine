@@ -84,6 +84,7 @@ To evolve additively into a 3-host repository (`agy` + Gemini CLI + Claude Code)
    - Gemini outputs pure JSON on `stdout` (`exit 0` with `{"decision": "deny", "reason": "..."}` on block); Claude exits `2` with reason on `stderr`. All diagnostics go to `stderr`.
    - `post_turn` checks `payload.get("stop_hook_active")` first, audits working tree + untracked `??` directly against `plan["tasks"][*]["files_touched"]`, allows bootstrap-only Phase 2 pauses, and never runs `verify_evidence.py`/`cochange.py`.
    - `pre_compact` writes `.yani/last_compact_snapshot.json` atomically via `tempfile` + `os.replace` only when yani markers exist.
+   - **Bounded Journal Writes (`ADR-003`):** `hook_bridge.py` is authorized to perform **best-effort** writes strictly inside `.yani/journal/**` ONLY when `_is_yani_project(cwd)` is already true (never creating `.yani/` or `.yani/journal/` in unrelated repositories). Journal I/O failures (`OSError`/`ENOSPC`) log to `stderr` and MUST NEVER alter fail-closed gate decisions. `SessionStart` outputs `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ...}}` (with `"decision": "allow"` for Gemini CLI and omitted top-level `decision` for Claude Code).
 4. **Skill Path Portability:**
    - All 13 `skills/*/SKILL.md` avoid `${extensionPath}` and repo-relative `skills/<name>/...` paths, using `<skill_dir>/...` resolution; all `INSTRUCTIONS.md` files stay intact for `PromptBuilder` runtime loading.
 
