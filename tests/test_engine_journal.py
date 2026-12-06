@@ -80,7 +80,7 @@ async def test_async_session_journal_parity_and_enospc_resilience(tmp_path):
     assert events[-1]["event"] == "pause"
 
     # ENOSPC / OSError must NEVER crash the engine
-    with patch("yani_engine.core.journal.os.write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+    with patch("yani_engine.core._journal_core.os.write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
         res_err = await j.append_event("S-eng-1", "llm_turn", {"tokens": 10}, critical=True)
         assert res_err is None
 
@@ -128,3 +128,44 @@ async def test_archiver_rotates_stale_journal_sessions_and_enforces_lru(tmp_path
     await archive_stale_journal_sessions(tmp_path, retention_days=30, max_blob_bytes=1024)
     assert not old_jsonl.exists()
     assert (tmp_path / ".yani" / "journal" / "archive" / "S-old.jsonl").is_file()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_contextvar_isolation_and_archiver_without_memory_md(tmp_path):
+    import asyncio
+    from yani_engine.core.archiver import archive_stale_sessions
+    from yani_engine.core.journal import AsyncSessionJournal
+    from yani_engine.core.telemetry import bind_journal_session, get_logger, init_telemetry, shutdown_telemetry
+
+    init_telemetry(enable_telemetry=False, log_format="json")
+    j = AsyncSessionJournal(tmp_path)
+
+    async def _worker(sid: str, marker: str):
+        bind_journal_session(j, sid)
+        get_logger("ctx-test").info("worker_ping", marker=marker)
+        await asyncio.sleep(0.01)
+        bind_journal_session(None, None)
+
+    await asyncio.gather(_worker("S-ctx-a", "A"), _worker("S-ctx-b", "B"))
+    await j.flush()
+    shutdown_telemetry()
+
+    ev_a = await j.read_events("S-ctx-a")
+    ev_b = await j.read_events("S-ctx-b")
+    assert len(ev_a) == 1 and ev_a[0]["data"]["marker"] == "A"
+    assert len(ev_b) == 1 and ev_b[0]["data"]["marker"] == "B"
+
+    # Archiver must still rotate stale journal sessions even without memory.md
+    orig = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        await j.append_event("S-nomem", "completed", {"ok": True}, critical=True)
+        await j.update_index(lambda idx: idx["sessions"].setdefault("S-nomem", {"session_id": "S-nomem", "status": "completed"}))
+        old_jsonl = tmp_path / ".yani" / "journal" / "S-nomem.jsonl"
+        old_time = time.time() - (40 * 86400)
+        os.utime(old_jsonl, (old_time, old_time))
+        await archive_stale_sessions()
+        assert not old_jsonl.exists()
+        assert (tmp_path / ".yani" / "journal" / "archive" / "S-nomem.jsonl").is_file()
+    finally:
+        os.chdir(orig)

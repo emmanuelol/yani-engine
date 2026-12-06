@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdlib-only durable session journal for yani-engine and yani-skill (ADR-003).
+"""Stdlib-only durable session journal core shared by yani_engine and yani-skill (ADR-003).
 
 Provides cooperative OS-level locking (.yani/journal/.lock), atomic pointer
 updates, mid-line crash tail sanitization, content-addressed blob offloading
@@ -15,6 +15,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -85,8 +86,7 @@ def _chmod_0600(path: Path) -> None:
 
 def _ensure_journal_dirs(root: str | Path) -> Path:
     jdir = journal_dir(root)
-    yani_dir = jdir.parent
-    yani_dir.mkdir(parents=True, exist_ok=True)
+    jdir.parent.mkdir(parents=True, exist_ok=True)
     for d in (jdir, jdir / "blobs", jdir / "archive"):
         d.mkdir(parents=True, exist_ok=True)
         _chmod_0700(d)
@@ -116,7 +116,7 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
-def atomic_write_bytes(target: Path, data: bytes) -> None:
+def atomic_write_bytes(target: Path, data: bytes, *, mode: int = 0o600) -> None:
     """Write target atomically using tmp + flush + fsync + os.replace + dir fsync."""
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -129,13 +129,22 @@ def atomic_write_bytes(target: Path, data: bytes) -> None:
             delete=False,
         ) as tmp:
             tmp_path = Path(tmp.name)
-            _chmod_0600(tmp_path)
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        _chmod_0600(tmp_path)
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
         os.replace(tmp_path, target)
-        _chmod_0600(target)
+        try:
+            os.chmod(target, mode)
+        except OSError:
+            pass
         _fsync_dir(target.parent)
     except Exception:
         if tmp_path is not None and tmp_path.exists():
@@ -146,9 +155,9 @@ def atomic_write_bytes(target: Path, data: bytes) -> None:
         raise
 
 
-def atomic_write_json(target: Path, payload: Any) -> None:
+def atomic_write_json(target: Path, payload: Any, *, mode: int = 0o600) -> None:
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    atomic_write_bytes(target, raw)
+    atomic_write_bytes(target, raw, mode=mode)
 
 
 @contextlib.contextmanager
@@ -201,7 +210,7 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
-def _evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None = None) -> None:
+def evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None = None) -> None:
     if max_blob_bytes <= 0 or not blobs_dir.is_dir():
         return
     entries: list[tuple[float, int, Path]] = []
@@ -219,7 +228,7 @@ def _evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None
     if total <= max_blob_bytes:
         return
 
-    entries.sort(key=lambda item: item[0])  # Oldest first
+    entries.sort(key=lambda item: item[0])
     for _mtime, size, p in entries:
         if total <= max_blob_bytes:
             break
@@ -253,7 +262,7 @@ def _write_blob_unlocked(
             os.utime(target, (now, now))
         except OSError:
             pass
-    _evict_blobs_lru(blobs_dir, max_blob_bytes, keep_name=target.name)
+    evict_blobs_lru(blobs_dir, max_blob_bytes, keep_name=target.name)
     return digest
 
 
@@ -268,18 +277,17 @@ def write_blob(
         return _write_blob_unlocked(root, payload, max_blob_bytes=max_blob_bytes)
 
 
-def _sanitize_jsonl_tail(jsonl_path: Path) -> None:
-    """Truncate partial/corrupt trailing line without newline before next append."""
+def _sanitize_jsonl_tail(jsonl_path: Path) -> int:
+    """Truncate partial/corrupt trailing line without newline; return truncated byte count."""
     if not jsonl_path.is_file():
-        return
+        return 0
     size = jsonl_path.stat().st_size
     if size == 0:
-        return
+        return 0
     with open(jsonl_path, "r+b") as f:
         f.seek(-1, os.SEEK_END)
         if f.read(1) == b"\n":
-            return
-        # Scan backwards in chunks to find last newline
+            return 0
         pos = size
         cut_at = 0
         chunk_size = 4096
@@ -295,6 +303,7 @@ def _sanitize_jsonl_tail(jsonl_path: Path) -> None:
         f.truncate(cut_at)
         f.flush()
         os.fsync(f.fileno())
+        return size - cut_at
 
 
 def _read_events_unlocked(jsonl_path: Path) -> list[dict[str, Any]]:
@@ -334,7 +343,8 @@ def append_event(
     """Append event to <session_id>.jsonl under OS lock with tail sanitization."""
     with journal_lock(root) as jdir:
         jsonl_path = jdir / f"{session_id}.jsonl"
-        _sanitize_jsonl_tail(jsonl_path)
+        is_new_file = not jsonl_path.exists()
+        truncated_bytes = _sanitize_jsonl_tail(jsonl_path)
         existing = _read_events_unlocked(jsonl_path)
         next_seq = (existing[-1].get("seq", 0) + 1) if existing else 1
 
@@ -348,6 +358,9 @@ def append_event(
             "critical": bool(critical),
             "data": clean_data,
         }
+        if truncated_bytes > 0:
+            record["recovered_truncated_bytes"] = truncated_bytes
+
         line_bytes = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         if len(line_bytes) > BLOB_OFFLOAD_THRESHOLD:
             blob_hash = _write_blob_unlocked(root, clean_data, max_blob_bytes=max_blob_bytes)
@@ -363,6 +376,8 @@ def append_event(
                 os.fsync(fd)
         finally:
             os.close(fd)
+        if critical and is_new_file:
+            _fsync_dir(jdir)
         return record
 
 
@@ -406,9 +421,9 @@ def _rebuild_index_unlocked(jdir: Path) -> dict[str, Any]:
                 entry["last_phase"] = d["phase"]
             if etype == "pause":
                 entry["status"] = "paused"
-            elif etype in ("session_completed", "completed"):
+            elif etype in ("session_completed", "completed", "task_completed"):
                 entry["status"] = "completed"
-            elif etype in ("interrupted", "session_interrupted"):
+            elif etype in ("interrupted", "session_interrupted", "task_failed"):
                 entry["status"] = "interrupted"
             elif etype == "session_start":
                 entry["status"] = "active"
@@ -482,3 +497,45 @@ def detect_session_status(entry: dict[str, Any]) -> str:
         except OSError:
             return "interrupted"
     return "active"
+
+
+def build_session_start_context(cwd: Path, base_msg: str) -> str:
+    """Append concise resumable session directive and git_drift note if available."""
+    if not (cwd / ".yani" / "journal").is_dir():
+        return base_msg
+    try:
+        idx = read_index(cwd)
+        sessions = idx.get("sessions", {})
+        resumable: list[tuple[str, dict[str, Any], str]] = []
+        for sid, entry in sessions.items():
+            eff = detect_session_status(entry)
+            if eff in ("paused", "interrupted"):
+                resumable.append((sid, entry, eff))
+        if not resumable:
+            return base_msg
+        sid, entry, eff = max(resumable, key=lambda item: str(item[1].get("last_ts") or ""))
+        drift_parts: list[str] = []
+        saved_head = entry.get("git_head")
+        saved_branch = entry.get("branch")
+        try:
+            rh = subprocess.run(["git", "-C", str(cwd), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=3)
+            rb = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=3)
+            curr_head = rh.stdout.strip() if rh.returncode == 0 else None
+            curr_branch = rb.stdout.strip() if rb.returncode == 0 else None
+            if saved_branch and curr_branch and saved_branch != curr_branch:
+                drift_parts.append(f"branch {saved_branch}->{curr_branch}")
+            if saved_head and curr_head and saved_head != curr_head:
+                drift_parts.append(f"head {str(saved_head)[:7]}->{curr_head[:7]}")
+        except Exception:
+            pass
+        drift_note = f"; git_drift: {', '.join(drift_parts)}" if drift_parts else ""
+        return (
+            f"{base_msg} Resumable session {sid} ({eff}): "
+            f"last_task={entry.get('last_task') or 'none'}, "
+            f"last_phase={entry.get('last_phase') or 'none'}, "
+            f"next_scope={entry.get('next_scope') or 'Continue active plan'}"
+            f"{drift_note}."
+        )
+    except Exception as exc:
+        print(f"[hook_bridge:session_start] journal read failed: {exc}", file=sys.stderr)
+        return base_msg

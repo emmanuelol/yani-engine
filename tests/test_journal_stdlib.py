@@ -106,6 +106,7 @@ def test_midline_truncation_recovery_and_blob_offload(tmp_path):
 
     events_after = journal.read_events(tmp_path, "S-crash")
     assert events_after[-1]["blob_sha256"] == ev2["blob_sha256"]
+    assert ev2.get("recovered_truncated_bytes", 0) > 0
 
 
 def test_rebuild_index_from_zero_byte_index_and_lru_eviction(tmp_path):

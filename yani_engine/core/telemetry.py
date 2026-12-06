@@ -13,6 +13,7 @@ import os
 import sys
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional
 
 # Structured logging
@@ -30,8 +31,8 @@ from opentelemetry.trace import Span, Status, StatusCode
 _TRACER_PROVIDER: Optional[TracerProvider] = None
 _METER_PROVIDER: Optional[MeterProvider] = None
 _IS_INITIALIZED: bool = False
-_ACTIVE_JOURNAL: Optional[Any] = None
-_ACTIVE_JOURNAL_SESSION_ID: Optional[str] = None
+_ACTIVE_JOURNAL_VAR: ContextVar[Optional[Any]] = ContextVar("yani_active_journal", default=None)
+_ACTIVE_JOURNAL_SESSION_VAR: ContextVar[Optional[str]] = ContextVar("yani_active_journal_session", default=None)
 
 # Metric instruments
 _TOKEN_COUNTER = None
@@ -41,20 +42,21 @@ _CIRCUIT_BREAKER_COUNTER = None
 
 
 def bind_journal_session(journal: Optional[Any], session_id: Optional[str]) -> None:
-    """Bind or unbind an AsyncSessionJournal session for non-blocking structlog mirroring."""
-    global _ACTIVE_JOURNAL, _ACTIVE_JOURNAL_SESSION_ID
-    _ACTIVE_JOURNAL = journal
-    _ACTIVE_JOURNAL_SESSION_ID = session_id
+    """Bind or unbind an AsyncSessionJournal session per async task via ContextVar."""
+    _ACTIVE_JOURNAL_VAR.set(journal)
+    _ACTIVE_JOURNAL_SESSION_VAR.set(session_id)
 
 
 def _journal_sink_processor(logger: Any, method_name: str, event_dict: Dict[str, Any]) -> Dict[str, Any]:
     """Non-blocking structlog processor mirroring structured events to the active journal."""
-    if _ACTIVE_JOURNAL is not None and _ACTIVE_JOURNAL_SESSION_ID:
+    active_journal = _ACTIVE_JOURNAL_VAR.get()
+    active_sid = _ACTIVE_JOURNAL_SESSION_VAR.get()
+    if active_journal is not None and active_sid:
         try:
             payload = dict(event_dict)
             payload.setdefault("level", method_name)
-            _ACTIVE_JOURNAL.enqueue_event(
-                _ACTIVE_JOURNAL_SESSION_ID,
+            active_journal.enqueue_event(
+                active_sid,
                 "telemetry",
                 payload,
                 critical=False,

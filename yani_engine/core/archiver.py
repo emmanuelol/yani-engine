@@ -24,8 +24,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from yani_engine.core._journal_core import evict_blobs_lru, journal_lock
 from yani_engine.core.config import config
-from yani_engine.core.journal import AsyncSessionJournal, _evict_blobs_lru
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import ASTMemoryMapper, split_markdown_cells, format_markdown_row
 
@@ -43,15 +43,14 @@ async def archive_stale_journal_sessions(
         if max_blob_bytes is None
         else max_blob_bytes
     )
-    j = AsyncSessionJournal(root)
-    jdir = j.journal_dir
+    jdir = Path(root).resolve() / ".yani" / "journal"
     if not jdir.is_dir():
         return
 
     def _rotate_sync() -> None:
         cutoff = time.time() - (max(0, int(days)) * 86400)
         try:
-            with j._lock() as locked_dir:
+            with journal_lock(root) as locked_dir:
                 archive_dir = locked_dir / "archive"
                 archive_dir.mkdir(parents=True, exist_ok=True)
                 idx_path = locked_dir / "index.json"
@@ -74,7 +73,7 @@ async def archive_stale_journal_sessions(
                         continue
                     if status in ("completed", "interrupted") and mtime < cutoff:
                         os.replace(p, archive_dir / p.name)
-                _evict_blobs_lru(locked_dir / "blobs", blob_cap)
+                evict_blobs_lru(locked_dir / "blobs", blob_cap)
         except OSError:
             pass
 
@@ -95,6 +94,7 @@ async def archive_stale_sessions() -> None:
     archive_keep_sessions = 1
 
     if not os.path.exists("memory.md"):
+        await archive_stale_journal_sessions()
         return
 
     # --- Phase 1: Read memory.md under full lock ---
@@ -116,6 +116,7 @@ async def archive_stale_sessions() -> None:
     # --- Phase 3: Locate Section Boundaries ---
     sess_start, sess_end = ASTMemoryMapper.locate_heading_block(content, "##", "Session Log")
     if sess_start == -1:
+        await archive_stale_journal_sessions()
         return
 
     # --- Phase 4: Identify Terminal Sessions ---
@@ -140,10 +141,12 @@ async def archive_stale_sessions() -> None:
                     terminal_sessions.append((sid, line, i))
 
     if len(terminal_sessions) <= archive_keep_sessions:
+        await archive_stale_journal_sessions()
         return
 
     to_archive = terminal_sessions[:-archive_keep_sessions]
     if not to_archive:
+        await archive_stale_journal_sessions()
         return
 
     # --- Phase 4: Ensure archive directories exist (non-blocking) ---

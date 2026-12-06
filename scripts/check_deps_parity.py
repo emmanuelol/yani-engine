@@ -84,7 +84,15 @@ def main() -> int:
     direct_imports = scan_direct_imports(ROOT / "yani_engine")
     missing_from_pyproject = sorted(direct_imports - runtime_set)
 
-    ok = not (only_in_req or missing_in_req or missing_from_pyproject)
+    core_path = ROOT / "yani_engine" / "core" / "_journal_core.py"
+    lite_path = ROOT / "skills" / "yani-skill" / "scripts" / "journal.py"
+    journal_core_parity = (
+        core_path.is_file()
+        and lite_path.is_file()
+        and core_path.read_bytes() == lite_path.read_bytes()
+    )
+
+    ok = not (only_in_req or missing_in_req or missing_from_pyproject) and journal_core_parity
     result = {
         "ok": ok,
         "runtime_count": len(runtime_set),
@@ -92,6 +100,7 @@ def main() -> int:
         "only_in_requirements": only_in_req,
         "missing_in_requirements": missing_in_req,
         "missing_from_pyproject": missing_from_pyproject,
+        "journal_core_parity": journal_core_parity,
     }
     print(json.dumps(result))
     return 0 if ok else 1
