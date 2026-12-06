@@ -205,3 +205,106 @@ def test_cli_help_includes_pause():
     )
     assert res.returncode == 0
     assert "pause" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_parallel_task_executors_isolate_sessions_and_signal_shutdown_reason(tmp_path):
+    import asyncio
+    from yani_engine.core.llm_provider import AbstractLLMProvider
+    from yani_engine.core.orchestrator import LLMOrchestrator
+    from yani_engine.core.task_executor import TaskExecutor
+
+    class FastProvider(AbstractLLMProvider):
+        async def create_chat_session(self, model_name: str, tools: list, system_instruction: str | None = None):
+            return {"session": True}
+
+        async def send_message(self, session, payload):
+            await asyncio.sleep(0.02)
+
+            class Resp:
+                text = "ok"
+                function_calls = []
+
+            return Resp()
+
+        def parse_tool_calls(self, response):
+            return []
+
+        def format_tool_response(self, tool_name: str, result: str, call_id: str | None = None):
+            return {}
+
+        def format_tool_error(self, tool_name: str, error: str, call_id: str | None = None):
+            return {}
+
+        async def prune_history(self, session, max_turns: int):
+            return session, False
+
+    orig = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        _init_git_repo(tmp_path)
+        (tmp_path / "lib").mkdir()
+        (tmp_path / "lib" / "checkpoint-protocol.md").write_text("# cp\n", encoding="utf-8")
+        (tmp_path / "memory.md").write_text(
+            """# Memory
+
+## Config
+- sandbox_mode: native
+
+## Session Log
+| Session ID | Start Time | End Time | Tasks Claimed | Outcome |
+|---|---|---|---|---|
+
+## Task Registry
+| Task ID | Title | Type | Status | Owner | Depends On | Assigned Session | Checkpoint |
+|---|---|---|---|---|---|---|---|
+| T-001 | Task 1 | change | pending | — | none | none | none |
+| T-002 | Task 2 | change | pending | — | none | none | none |
+
+## Task Details
+### T-001: Task 1
+- **Status**: pending
+- **Estimated Effort**: small
+
+### T-002: Task 2
+- **Status**: pending
+- **Estimated Effort**: small
+""",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_key"}):
+            orch = LLMOrchestrator(plugin_dir=".")
+            prov = FastProvider()
+            orch.provider = prov
+            orch.providers = {"cloud": prov}
+            await asyncio.gather(
+                TaskExecutor(orch).execute_task("T-001", "Task 1"),
+                TaskExecutor(orch).execute_task("T-002", "Task 2"),
+            )
+
+            j = AsyncSessionJournal(tmp_path)
+            idx = await j.read_index()
+            assert len(idx["sessions"]) == 2
+            for sid, entry in idx["sessions"].items():
+                assert entry["status"] == "completed"
+                evs = await j.read_events(sid)
+                task_ids = {e["data"].get("task_id") for e in evs if e.get("data", {}).get("task_id")}
+                assert len(task_ids) == 1
+
+            # Signal shutdown reason must not report budget exhaustion
+            await orch._graceful_shutdown(reason="signal:SIGTERM")
+            idx2 = await j.read_index()
+            found_sig = False
+            for sid in idx2["sessions"]:
+                for e in await j.read_events(sid):
+                    if e.get("data", {}).get("outcome") == "interrupted-signal:SIGTERM":
+                        found_sig = True
+            assert found_sig
+    finally:
+        os.chdir(orig)
+
+
+def test_env_example_includes_journal_and_max_tokens():
+    env_text = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
+    for key in ("ANTHROPIC_MAX_TOKENS", "JOURNAL_ENABLED", "JOURNAL_MAX_BLOB_MB", "JOURNAL_RETENTION_DAYS"):
+        assert key in env_text

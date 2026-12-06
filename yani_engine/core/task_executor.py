@@ -335,6 +335,7 @@ Mandatory rules:
                     task_id=task_id,
                     max_iterations=max_iters,
                     worker_id=worker_id,
+                    session_id=session_id,
                 )
                 o.budget_manager.check_and_harvest()
 
@@ -377,21 +378,45 @@ Mandatory rules:
                     {"task_id": task_id, "phase": "checkpoint", **snap},
                     critical=True,
                 )
-                await journal.append_event(
+                ev_done = await journal.append_event(
                     session_id,
                     "task_completed",
                     {"task_id": task_id, "phase": "completed", "git_head": snap["git_head"], "branch": snap["branch"]},
                     critical=True,
                 )
+                await journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                        {
+                            "session_id": session_id,
+                            "status": "completed",
+                            "last_task": task_id,
+                            "last_phase": "completed",
+                            "last_seq": ev_done["seq"] if ev_done else None,
+                            "git_head": snap["git_head"],
+                            "branch": snap["branch"],
+                        }
+                    )
+                )
 
         except BudgetExhaustedException:
             if journal is not None:
                 await journal.flush()
-                await journal.append_event(
+                ev_fail = await journal.append_event(
                     session_id,
                     "task_failed",
                     {"task_id": task_id, "reason": "budget_exhausted"},
                     critical=True,
+                )
+                await journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                        {
+                            "session_id": session_id,
+                            "status": "interrupted",
+                            "last_task": task_id,
+                            "last_phase": "failed",
+                            "last_seq": ev_fail["seq"] if ev_fail else None,
+                        }
+                    )
                 )
             print(
                 f"Task {task_id} interrupted: Budget exhausted at "
@@ -408,11 +433,22 @@ Mandatory rules:
         except Exception as exc:
             if journal is not None:
                 await journal.flush()
-                await journal.append_event(
+                ev_err = await journal.append_event(
                     session_id,
                     "task_failed",
                     {"task_id": task_id, "reason": str(exc)[:300]},
                     critical=True,
+                )
+                await journal.update_index(
+                    lambda idx: idx["sessions"].setdefault(session_id, {}).update(
+                        {
+                            "session_id": session_id,
+                            "status": "interrupted",
+                            "last_task": task_id,
+                            "last_phase": "failed",
+                            "last_seq": ev_err["seq"] if ev_err else None,
+                        }
+                    )
                 )
             raise
         finally:

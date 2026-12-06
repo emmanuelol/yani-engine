@@ -57,13 +57,13 @@ class AgentRunner:
         self._log = get_logger("agent_runner")
         self._last_retries = 0
 
-    def _emit_journal(self, event: str, data: dict, *, critical: bool = False) -> None:
+    def _emit_journal(self, event: str, data: dict, *, critical: bool = False, session_id: str | None = None) -> None:
         journal = getattr(self._o, "journal", None)
-        sid = getattr(self._o, "active_session_id", None)
+        sid = session_id or getattr(self._o, "active_session_id", None)
         if journal is not None and sid:
             journal.enqueue_event(sid, event, data, critical=critical)
 
-    def _record_llm_turn(self, response, active_provider, task_id: str | None) -> None:
+    def _record_llm_turn(self, response, active_provider, task_id: str | None, session_id: str | None = None) -> None:
         model_name = getattr(self._o, "model", "unknown")
         usage = getattr(response, "usage", None)
         tokens = 0
@@ -87,6 +87,7 @@ class AgentRunner:
                 "retries": self._last_retries,
             },
             critical=False,
+            session_id=session_id,
         )
 
     async def _send_message_with_backoff(self, chat_session, payload, active_provider):
@@ -206,6 +207,7 @@ class AgentRunner:
         task_id=None,
         max_iterations=15,
         worker_id=None,
+        session_id: str | None = None,
     ):
         o = self._o
 
@@ -214,7 +216,7 @@ class AgentRunner:
 
         response = await self._send_message_with_backoff(chat_session, initial_payload, active_provider)
         self._record_tokens(response, initial_payload)
-        self._record_llm_turn(response, active_provider, task_id)
+        self._record_llm_turn(response, active_provider, task_id, session_id=session_id)
 
         print(f"⏱️ [NETWORK] LLM responded in {time.time() - t0:.1f}s")
         degraded_consecutive = 0  # Track consecutive degraded tool calls
@@ -328,6 +330,7 @@ class AgentRunner:
                                     "ok": True,
                                 },
                                 critical=False,
+                                session_id=session_id,
                             )
                         except Exception as e:
                             msg = f"Tool {tool_name} failed: {e}"
@@ -356,6 +359,7 @@ class AgentRunner:
                                     "error": safe_e[:300],
                                 },
                                 critical=False,
+                                session_id=session_id,
                             )
                     else:
                         msg = f"Tool {tool_name} not found"
@@ -387,7 +391,7 @@ class AgentRunner:
                     )
 
             self._record_tokens(response, parts)
-            self._record_llm_turn(response, active_provider, task_id)
+            self._record_llm_turn(response, active_provider, task_id, session_id=session_id)
             try:
                 o.budget_manager.check_and_harvest()
             except Exception:

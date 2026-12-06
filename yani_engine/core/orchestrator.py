@@ -151,14 +151,17 @@ class LLMOrchestrator:
             
         return filtered
 
-    async def _graceful_shutdown(self, task_id: str = None):
+    async def _graceful_shutdown(self, task_id: str = None, reason: str = "budget"):
         if not hasattr(self, "_shutdown_lock"):
             self._shutdown_lock = asyncio.Lock()
         async with self._shutdown_lock:
             if getattr(self, "_is_shutting_down", False):
                 return
             self._is_shutting_down = True
-            print("CRITICAL: Budget Exhausted. Initiating Graceful Shutdown Sequence...")
+            if reason == "budget":
+                print("CRITICAL: Budget Exhausted. Initiating Graceful Shutdown Sequence...")
+            else:
+                print(f"CRITICAL: Shutdown requested ({reason}). Initiating Graceful Shutdown Sequence...")
             
             # 1. Update task statuses safely via the state manager
             state = TaskRegistryState()
@@ -170,8 +173,9 @@ class LLMOrchestrator:
                     interrupted_ids.append(tid)
             await flush_task_registry()
 
+            outcome = f"interrupted-{reason}"
             # 2. Build the summary string
-            summary = f"## Session Handoff Summary\n- Outcome: interrupted-budget\n"
+            summary = f"## Session Handoff Summary\n- Outcome: {outcome}\n"
             if task_id:
                 summary += f"- Interrupted Task: {task_id}\n"
             elif interrupted_ids:
@@ -192,7 +196,7 @@ class LLMOrchestrator:
                     "task_id": task_id,
                     "interrupted_tasks": interrupted_ids,
                     "next_scope": "Resume interrupted tasks",
-                    "outcome": "interrupted-budget",
+                    "outcome": outcome,
                 }
                 await self.journal.append_event(sid, "handoff", payload, critical=True)
                 await self.journal.append_event(sid, "pause", payload, critical=True)
@@ -245,19 +249,7 @@ class LLMOrchestrator:
             from yani_engine.core.mcp_manager import connect_mcp
             await connect_mcp(self)
 
-        installed_signals: list[signal.Signals] = []
-        try:
-            loop = asyncio.get_running_loop()
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                try:
-                    loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._graceful_shutdown()))
-                    installed_signals.append(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    pass
-        except RuntimeError:
-            pass
-
-        try:
+        async def _dispatch() -> None:
             async with trace_span("command.execute", {"command.name": command}):
                 if command == "rollback":
                     from yani_engine.commands.handlers import handle_rollback
@@ -288,6 +280,30 @@ class LLMOrchestrator:
                     await handle_start(self, args)
                 else:
                     print(f"Error: Unknown command '{command}'")
+
+        main_task = asyncio.create_task(_dispatch())
+
+        async def _on_signal(sig_name: str) -> None:
+            await self._graceful_shutdown(reason=f"signal:{sig_name}")
+            if not main_task.done():
+                main_task.cancel()
+
+        installed_signals: list[signal.Signals] = []
+        try:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(_on_signal(s.name)))
+                    installed_signals.append(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+        except RuntimeError:
+            pass
+
+        try:
+            await main_task
+        except asyncio.CancelledError:
+            pass
         finally:
             try:
                 loop = asyncio.get_running_loop()
