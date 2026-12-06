@@ -25,8 +25,8 @@ All runtime artifacts live under `.yani/journal/` (gitignored via `.yani/`):
 - `.yani/journal/blobs/<sha256>.json`: Content-addressed payloads offloaded when serialized event size exceeds 3 KB.
 - `.yani/journal/archive/`: Rotated closed/stale session `.jsonl` files.
 
-### 2. Cooperative OS-Level Locking
-Both the autonomous engine (`yani_engine/core/journal.py`) and the lite plane (`skills/yani-skill/scripts/journal.py`) MUST acquire an exclusive lock on `.yani/journal/.lock` before mutating `index.json`, `plan.json`, or appending to `<session_id>.jsonl`:
+### 2. Single Core Mirror & Cooperative OS-Level Locking
+Both the autonomous engine (`yani_engine/core/journal.py`, thin async facade) and the lite plane (`skills/yani-skill/scripts/journal.py` and `claude-plugin/skills/yani-skill/scripts/journal.py`) share a single stdlib-only core (`yani_engine/core/_journal_core.py`, enforced byte-exact by `scripts/check_deps_parity.py` and `scripts/build_claude_bundle.py --check`). Both planes MUST acquire an exclusive lock on `.yani/journal/.lock` before mutating `index.json`, `plan.json`, or appending to `<session_id>.jsonl`:
 - **POSIX**: `fcntl.flock(fd, fcntl.LOCK_EX)`
 - **Windows fallback**: `msvcrt.locking(fd, msvcrt.LK_LOCK, 1)`
 - No split-brain lock files or RAM-only mutexes may substitute for `.yani/journal/.lock`.
@@ -36,7 +36,7 @@ Both the autonomous engine (`yani_engine/core/journal.py`) and the lite plane (`
 - **Selective `fsync` Policy**:
   - **Critical events** (`deny`, `plan_created`, `checkpoint`, `pause`, `handoff`, `task_started`, `task_completed`, `task_failed`) and atomic pointer updates (`index.json`, `plan.json`, `blobs/<sha256>.json`): write to temporary file, `flush()`, `os.fsync(fd)`, `os.replace(tmp, target)`, and `os.fsync(dir_fd)`, cleaning up `.tmp` on exception.
   - **High-frequency `allow` events**: write directly via `os.write` loop in `O_APPEND` mode under `.lock` without `os.fsync()` (relying on OS page cache to avoid latency spikes).
-- **Mid-Line Crash Tail Sanitization**: Before appending to `<session_id>.jsonl`, the writer checks the trailing byte under `.lock`. If the file is non-empty and does not end with `\n`, the truncated partial tail is truncated back to the last `\n` (with a recovery marker) so subsequent appends never concatenate onto a corrupt line.
+- **Mid-Line Crash Tail Sanitization**: Before appending to `<session_id>.jsonl`, the writer checks the trailing byte under `.lock`. If the file is non-empty and does not end with `\n`, the truncated partial tail is truncated back to the last `\n` and the next event records `recovered_truncated_bytes` so subsequent appends never concatenate onto a corrupt line. Creating a new critical `.jsonl` also executes `_fsync_dir` on `.yani/journal/`.
 - **Monotonic `seq` & `PIPE_BUF` Bound**: Every append assigns a strictly monotonic `seq` per session and offloads payloads > 3 KB to `blobs/<sha256>.json` so each JSONL line remains safely below `PIPE_BUF` (4 KB).
 - **Index Recovery**: `read_events` ignores a malformed/truncated trailing line. If `index.json` is missing, 0 bytes, or corrupt JSON, `rebuild_index()` reconstructs it deterministically by scanning `<session_id>.jsonl`.
 
@@ -52,7 +52,7 @@ A session is NEVER marked `interrupted` solely because `last_ts` is old (which b
 
 ### 6. Security & Secret Redaction
 - **Pre-Disk Redaction**: All event `data` and `blobs/` payloads pass through recursive `redact_secrets()` before serialization, scrubbing `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `AIza...`, `sk-ant-...`, `Bearer ...`, `*_API_KEY=...`, `*_SECRET=...`, and URL `user:pass@` credentials.
-- **Strict Permissions**: `.yani/journal/` and subdirectories are created with `0o700`; journal files, locks, indexes, and blobs are created/chmodded to `0o600`.
+- **Strict Permissions**: `.yani/journal/` and subdirectories are created with `0o700`; journal files, locks, indexes, `.yani/journal/plan.json`, and blobs are created/chmodded to `0o600`. The workspace `plan.json` written by `save_plan.py` uses `0o644` so repository tools and non-privileged readers can inspect it.
 
 ### 7. Retention & Blob Cap
 - Closed/stale sessions older than `journal_retention_days` (default `30`) are rotated to `.yani/journal/archive/`.

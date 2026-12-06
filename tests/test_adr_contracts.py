@@ -39,6 +39,9 @@ def test_adr_003_exists_and_freezes_durable_contracts():
     assert "hostname" in text.lower()
     assert "0o700" in text
     assert "0o600" in text
+    assert "0o644" in text
+    assert "_journal_core.py" in text
+    assert "recovered_truncated_bytes" in text
     assert "50 MB" in text or "50MB" in text
     assert "archive/" in text
 
@@ -51,3 +54,4 @@ def test_adr_002_amended_for_bounded_journal_writes():
     assert "_is_yani_project" in text
     assert "best-effort" in text.lower()
     assert "ADR-003" in text
+    assert "systemMessage" in text
