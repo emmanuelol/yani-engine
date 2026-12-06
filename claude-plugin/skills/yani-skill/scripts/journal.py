@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Stdlib-only durable session journal for yani-engine and yani-skill (ADR-003).
+
+Provides cooperative OS-level locking (.yani/journal/.lock), atomic pointer
+updates, mid-line crash tail sanitization, content-addressed blob offloading
+with LRU eviction, secret redaction, and strict 0o700/0o600 permissions.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+if os.name == "nt":  # pragma: no cover - Windows fallback
+    import msvcrt
+else:
+    import fcntl
+
+SCHEMA_VERSION = 1
+DEFAULT_MAX_BLOB_BYTES = 50 * 1024 * 1024  # 50 MB LRU cap
+BLOB_OFFLOAD_THRESHOLD = 3072  # Keep JSONL lines safely below PIPE_BUF (4 KB)
+
+_SENSITIVE_KEYS = {
+    "api_key",
+    "apikey",
+    "gemini_api_key",
+    "google_api_key",
+    "anthropic_api_key",
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "access_token",
+    "refresh_token",
+    "authorization",
+}
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"AIza[0-9A-Za-z\-_]{20,}"), "[REDACTED]"),
+    (re.compile(r"sk-ant-[0-9A-Za-z\-_]{10,}"), "[REDACTED]"),
+    (re.compile(r"\bsk-[0-9A-Za-z]{20,}"), "[REDACTED]"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), "Bearer [REDACTED]"),
+    (
+        re.compile(
+            r"\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD))\s*([:=])\s*([^\s\"',;]+)",
+            re.IGNORECASE,
+        ),
+        r"\1\2[REDACTED]",
+    ),
+    (re.compile(r"(https?://[^:/\s]+):([^@/\s]+)@"), r"\1:[REDACTED]@"),
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def journal_dir(root: str | Path) -> Path:
+    return Path(root).resolve() / ".yani" / "journal"
+
+
+def _chmod_0700(path: Path) -> None:
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_0600(path: Path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _ensure_journal_dirs(root: str | Path) -> Path:
+    jdir = journal_dir(root)
+    yani_dir = jdir.parent
+    yani_dir.mkdir(parents=True, exist_ok=True)
+    for d in (jdir, jdir / "blobs", jdir / "archive"):
+        d.mkdir(parents=True, exist_ok=True)
+        _chmod_0700(d)
+    return jdir
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    if os.name == "nt":  # pragma: no cover
+        return
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write to journal descriptor")
+        written += n
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write target atomically using tmp + flush + fsync + os.replace + dir fsync."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            _chmod_0600(tmp_path)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        _chmod_0600(tmp_path)
+        os.replace(tmp_path, target)
+        _chmod_0600(target)
+        _fsync_dir(target.parent)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_json(target: Path, payload: Any) -> None:
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(target, raw)
+
+
+@contextlib.contextmanager
+def journal_lock(root: str | Path) -> Iterator[Path]:
+    """Acquire exclusive OS-level cooperative lock on .yani/journal/.lock."""
+    jdir = _ensure_journal_dirs(root)
+    lock_path = jdir / ".lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    _chmod_0600(lock_path)
+    try:
+        if os.name == "nt":  # pragma: no cover
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield jdir
+        finally:
+            if os.name == "nt":  # pragma: no cover
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def redact_secrets(obj: Any) -> Any:
+    """Recursively scrub API keys, bearer tokens, and URL credentials."""
+    if isinstance(obj, str):
+        out = obj
+        for pat, repl in _SECRET_PATTERNS:
+            out = pat.sub(repl, out)
+        return out
+    if isinstance(obj, dict):
+        cleaned: dict[Any, Any] = {}
+        for k, v in obj.items():
+            key_str = str(k).lower()
+            if key_str in _SENSITIVE_KEYS and isinstance(v, str) and v:
+                cleaned[k] = "[REDACTED]"
+            else:
+                cleaned[k] = redact_secrets(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [redact_secrets(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [redact_secrets(item) for item in obj]
+    return obj
+
+
+def _evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None = None) -> None:
+    if max_blob_bytes <= 0 or not blobs_dir.is_dir():
+        return
+    entries: list[tuple[float, int, Path]] = []
+    total = 0
+    for p in blobs_dir.iterdir():
+        if not p.is_file() or p.suffix != ".json":
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        total += st.st_size
+        entries.append((st.st_mtime, st.st_size, p))
+
+    if total <= max_blob_bytes:
+        return
+
+    entries.sort(key=lambda item: item[0])  # Oldest first
+    for _mtime, size, p in entries:
+        if total <= max_blob_bytes:
+            break
+        if keep_name and p.name == keep_name:
+            continue
+        try:
+            p.unlink()
+            total -= size
+        except OSError:
+            pass
+
+
+def _write_blob_unlocked(
+    root: str | Path,
+    payload: Any,
+    *,
+    max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
+) -> str:
+    jdir = _ensure_journal_dirs(root)
+    blobs_dir = jdir / "blobs"
+    sanitized = redact_secrets(payload)
+    canonical = json.dumps(sanitized, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    target = blobs_dir / f"{digest}.json"
+    if not target.exists():
+        atomic_write_bytes(target, canonical + b"\n")
+    else:
+        _chmod_0600(target)
+        try:
+            now = time.time()
+            os.utime(target, (now, now))
+        except OSError:
+            pass
+    _evict_blobs_lru(blobs_dir, max_blob_bytes, keep_name=target.name)
+    return digest
+
+
+def write_blob(
+    root: str | Path,
+    payload: Any,
+    *,
+    max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
+) -> str:
+    """Persist content-addressed blob atomically under journal lock with LRU cap."""
+    with journal_lock(root):
+        return _write_blob_unlocked(root, payload, max_blob_bytes=max_blob_bytes)
+
+
+def _sanitize_jsonl_tail(jsonl_path: Path) -> None:
+    """Truncate partial/corrupt trailing line without newline before next append."""
+    if not jsonl_path.is_file():
+        return
+    size = jsonl_path.stat().st_size
+    if size == 0:
+        return
+    with open(jsonl_path, "r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        if f.read(1) == b"\n":
+            return
+        # Scan backwards in chunks to find last newline
+        pos = size
+        cut_at = 0
+        chunk_size = 4096
+        while pos > 0:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            f.seek(pos, os.SEEK_SET)
+            buf = f.read(read_len)
+            nl = buf.rfind(b"\n")
+            if nl != -1:
+                cut_at = pos + nl + 1
+                break
+        f.truncate(cut_at)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _read_events_unlocked(jsonl_path: Path) -> list[dict[str, Any]]:
+    if not jsonl_path.is_file():
+        return []
+    events: list[dict[str, Any]] = []
+    with open(jsonl_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                events.append(parsed)
+    return events
+
+
+def read_events(root: str | Path, session_id: str) -> list[dict[str, Any]]:
+    """Read valid events for session_id, tolerating truncated trailing lines."""
+    jsonl_path = journal_dir(root) / f"{session_id}.jsonl"
+    return _read_events_unlocked(jsonl_path)
+
+
+def append_event(
+    root: str | Path,
+    session_id: str,
+    event: str,
+    data: dict[str, Any] | None = None,
+    *,
+    critical: bool = True,
+    ts: str | None = None,
+    max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
+) -> dict[str, Any]:
+    """Append event to <session_id>.jsonl under OS lock with tail sanitization."""
+    with journal_lock(root) as jdir:
+        jsonl_path = jdir / f"{session_id}.jsonl"
+        _sanitize_jsonl_tail(jsonl_path)
+        existing = _read_events_unlocked(jsonl_path)
+        next_seq = (existing[-1].get("seq", 0) + 1) if existing else 1
+
+        clean_data = redact_secrets(data or {})
+        record: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "seq": next_seq,
+            "ts": ts or _utc_now_iso(),
+            "session_id": session_id,
+            "event": event,
+            "critical": bool(critical),
+            "data": clean_data,
+        }
+        line_bytes = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(line_bytes) > BLOB_OFFLOAD_THRESHOLD:
+            blob_hash = _write_blob_unlocked(root, clean_data, max_blob_bytes=max_blob_bytes)
+            record["data"] = {"offloaded": True, "bytes": len(line_bytes)}
+            record["blob_sha256"] = blob_hash
+            line_bytes = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+        fd = os.open(str(jsonl_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            _chmod_0600(jsonl_path)
+            _write_all(fd, line_bytes)
+            if critical:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        return record
+
+
+def _empty_index() -> dict[str, Any]:
+    return {"schema_version": SCHEMA_VERSION, "sessions": {}}
+
+
+def _rebuild_index_unlocked(jdir: Path) -> dict[str, Any]:
+    index = _empty_index()
+    for p in sorted(jdir.glob("*.jsonl")):
+        sid = p.stem
+        events = _read_events_unlocked(p)
+        if not events:
+            continue
+        entry: dict[str, Any] = {
+            "session_id": sid,
+            "status": "active",
+            "host": None,
+            "mode": None,
+            "pid": None,
+            "hostname": None,
+            "started_at": events[0].get("ts"),
+            "last_ts": events[-1].get("ts"),
+            "last_seq": events[-1].get("seq", len(events)),
+            "last_task": None,
+            "last_phase": None,
+            "next_scope": None,
+            "plan_hash": None,
+            "git_head": None,
+            "branch": None,
+        }
+        for ev in events:
+            etype = ev.get("event")
+            d = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            for key in ("host", "mode", "pid", "hostname", "plan_hash", "git_head", "branch", "next_scope"):
+                if key in d and d[key] is not None:
+                    entry[key] = d[key]
+            if "task_id" in d and d["task_id"] is not None:
+                entry["last_task"] = d["task_id"]
+            if "phase" in d and d["phase"] is not None:
+                entry["last_phase"] = d["phase"]
+            if etype == "pause":
+                entry["status"] = "paused"
+            elif etype in ("session_completed", "completed"):
+                entry["status"] = "completed"
+            elif etype in ("interrupted", "session_interrupted"):
+                entry["status"] = "interrupted"
+            elif etype == "session_start":
+                entry["status"] = "active"
+        index["sessions"][sid] = entry
+
+    atomic_write_json(jdir / "index.json", index)
+    return index
+
+
+def rebuild_index(root: str | Path) -> dict[str, Any]:
+    """Reconstruct index.json deterministically from <session_id>.jsonl logs."""
+    with journal_lock(root) as jdir:
+        return _rebuild_index_unlocked(jdir)
+
+
+def _load_or_rebuild_index_unlocked(jdir: Path) -> dict[str, Any]:
+    idx_path = jdir / "index.json"
+    if idx_path.is_file() and idx_path.stat().st_size > 0:
+        try:
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+                data.setdefault("schema_version", SCHEMA_VERSION)
+                return data
+        except Exception:
+            pass
+    if list(jdir.glob("*.jsonl")):
+        return _rebuild_index_unlocked(jdir)
+    return _empty_index()
+
+
+def read_index(root: str | Path) -> dict[str, Any]:
+    """Read index.json, rebuilding from JSONL logs if missing, 0 bytes, or corrupt."""
+    jdir = journal_dir(root)
+    idx_path = jdir / "index.json"
+    if idx_path.is_file() and idx_path.stat().st_size > 0:
+        try:
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+                return data
+        except Exception:
+            pass
+    if jdir.is_dir() and list(jdir.glob("*.jsonl")):
+        return rebuild_index(root)
+    return _empty_index()
+
+
+def update_index(root: str | Path, mutate: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+    """Atomically mutate index.json under exclusive journal lock."""
+    with journal_lock(root) as jdir:
+        data = _load_or_rebuild_index_unlocked(jdir)
+        mutate(data)
+        data["schema_version"] = SCHEMA_VERSION
+        atomic_write_json(jdir / "index.json", data)
+        return data
+
+
+def detect_session_status(entry: dict[str, Any]) -> str:
+    """Distinguish active local process from crashed/interrupted session via pid+hostname."""
+    status = str(entry.get("status") or "unknown")
+    if status != "active":
+        return status
+    pid = entry.get("pid")
+    hostname = entry.get("hostname")
+    if hostname and hostname == socket.gethostname() and isinstance(pid, int) and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return "interrupted"
+        except PermissionError:
+            return "active"
+        except OSError:
+            return "interrupted"
+    return "active"
