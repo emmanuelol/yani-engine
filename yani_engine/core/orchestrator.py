@@ -155,7 +155,6 @@ class LLMOrchestrator:
     async def _graceful_shutdown(self, task_id: str = None, reason: str = "budget"):
         if not hasattr(self, "_shutdown_lock"):
             self._shutdown_lock = asyncio.Lock()
-        self._signal_tasks: set[asyncio.Task] = set()
         async with self._shutdown_lock:
             if getattr(self, "_is_shutting_down", False):
                 return
