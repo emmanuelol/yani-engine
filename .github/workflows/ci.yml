@@ -47,6 +47,7 @@ jobs:
           uv venv .venv
           source .venv/bin/activate
           uv pip install -r requirements.txt
+          uv pip install --no-deps -e .
 
       - name: Verify Dependency Parity, Frontmatter & Claude Bundle
         run: |

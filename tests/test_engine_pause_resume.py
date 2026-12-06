@@ -198,8 +198,14 @@ async def test_resume_handler_reconciles_journal_and_is_idempotent(tmp_path):
 
 
 def test_cli_help_includes_pause():
+    repo_root = Path(__file__).resolve().parent.parent
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
     res = subprocess.run(
         [sys.executable, "-m", "yani_engine.cli.main", "--help"],
+        cwd=str(repo_root),
+        env=env,
         capture_output=True,
         text=True,
     )
