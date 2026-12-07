@@ -42,7 +42,7 @@ rules:
     severity: ERROR
     message: "Use yaml.safe_load() instead of yaml.load() without SafeLoader."
     patterns:
-      - pattern: yaml.load($DATA)
+      - pattern: yaml.load($DATA, ...)
       - pattern-not: yaml.load($DATA, Loader=yaml.SafeLoader)
       - pattern-not: yaml.load($DATA, Loader=yaml.CSafeLoader)
 

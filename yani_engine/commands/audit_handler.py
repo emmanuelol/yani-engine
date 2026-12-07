@@ -68,6 +68,7 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
                       future --task-id / --max-attempts flags).
     """
     from rich.console import Console
+    from rich.markup import escape as rich_escape
     from rich.table import Table
 
     console = Console()
@@ -86,9 +87,25 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
         console.print("[green]No tasks currently awaiting review.[/green]")
         return
 
-    blocked, plane_c_digest = run_pre_diff_plane_c_gate(Path.cwd())
+    changed_files: list[str] | None = None
+    git_res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "--name-only", "HEAD"],
+        cwd=str(Path.cwd()),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if git_res.returncode == 0:
+        changed_files = [f for f in git_res.stdout.splitlines() if f.strip()]
+
+    blocked, plane_c_digest = await asyncio.to_thread(
+        run_pre_diff_plane_c_gate,
+        Path.cwd(),
+        files=changed_files,
+    )
     if blocked:
-        console.print(f"[red]Plane-C gate blocked Diff-Gate:[/red] {plane_c_digest}")
+        console.print(f"[red]Plane-C gate blocked Diff-Gate:[/red] {rich_escape(plane_c_digest)}")
         return
 
 

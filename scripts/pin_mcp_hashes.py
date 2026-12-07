@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,18 @@ def _is_remote_server(cfg: dict[str, Any]) -> bool:
     return "url" in cfg and "command" not in cfg
 
 
+def _resolve_local_command(command: str, args: list[str]) -> tuple[str, list[str]]:
+    """Prefer globally installed MCP binary over npx when present on PATH."""
+    if command == "npx":
+        if "codegraph" in args and shutil.which("codegraph"):
+            idx = args.index("codegraph")
+            return "codegraph", args[idx + 1 :]
+        if "@upstash/context7-mcp" in args and shutil.which("context7-mcp"):
+            idx = args.index("@upstash/context7-mcp")
+            return "context7-mcp", args[idx + 1 :]
+    return command, args
+
+
 async def _snapshot_stdio_server(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -52,17 +65,21 @@ async def _snapshot_stdio_server(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
 
+    raw_cmd = str(cfg["command"])
+    raw_args = [str(a) for a in (cfg.get("args") or [])]
+    cmd, args = _resolve_local_command(raw_cmd, raw_args)
+
     params = StdioServerParameters(
-        command=str(cfg["command"]),
-        args=[str(a) for a in (cfg.get("args") or [])],
+        command=cmd,
+        args=args,
         env=env,
     )
     async with (
         stdio_client(params) as (read_stream, write_stream),
         ClientSession(read_stream, write_stream) as session,
     ):
-        await session.initialize()
-        resp = await session.list_tools()
+        await asyncio.wait_for(session.initialize(), timeout=15.0)
+        resp = await asyncio.wait_for(session.list_tools(), timeout=15.0)
         return [
             {
                 "name": t.name,
@@ -135,8 +152,8 @@ def main() -> int:
         if not args.output.is_file():
             print(json.dumps({"ok": False, "error": f"Missing lockfile: {args.output}"}))
             return 1
-        existing = args.output.read_text(encoding="utf-8")
-        if existing != rendered:
+        existing_data = json.loads(args.output.read_text(encoding="utf-8"))
+        if existing_data.get("hashes") != payload["hashes"]:
             print(json.dumps({"ok": False, "error": "Lockfile drift detected"}))
             return 1
         print(json.dumps({"ok": True, "entries": len(payload["hashes"])}))

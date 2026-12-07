@@ -76,8 +76,10 @@ def test_gate_core_sha256_parity_and_stdlib_only_ast():
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_roots.add(node.module.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, f"_gate_core.py must not use relative imports: level={node.level}"
+            if node.module:
+                imported_roots.add(node.module.split(".")[0])
 
     non_stdlib = sorted(imported_roots - sys.stdlib_module_names)
     assert not non_stdlib, f"_gate_core.py must use stdlib only, found: {non_stdlib}"

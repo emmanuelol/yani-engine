@@ -8,14 +8,14 @@
       },
       "profile": "claude-plugin",
       "server": "codegraph",
-      "sha256": "288e21848cf2aa0f57312418473afbd45f4d34be40947c63f8cda4fcb0dbe700",
+      "sha256": "ddd214e24daaecbbfd2bfe31eae89efc87afc13ee5c841c94e6e12b893506779",
       "tool_count": 6
     },
     "claude-plugin:context7": {
       "env": {},
       "profile": "claude-plugin",
       "server": "context7",
-      "sha256": "ebe9c43df98bf86af56fe409aee441a1644fcdf9eb0c43cbd25cac411f0610dd",
+      "sha256": "1c24d7f6a5bd09b6416ebe0eea92d0ee4abc79c64335f949ba5de16811cfd8ad",
       "tool_count": 2
     },
     "gemini-extension:codegraph": {
@@ -26,14 +26,14 @@
       },
       "profile": "gemini-extension",
       "server": "codegraph",
-      "sha256": "288e21848cf2aa0f57312418473afbd45f4d34be40947c63f8cda4fcb0dbe700",
+      "sha256": "ddd214e24daaecbbfd2bfe31eae89efc87afc13ee5c841c94e6e12b893506779",
       "tool_count": 6
     },
     "gemini-extension:context7": {
       "env": {},
       "profile": "gemini-extension",
       "server": "context7",
-      "sha256": "ebe9c43df98bf86af56fe409aee441a1644fcdf9eb0c43cbd25cac411f0610dd",
+      "sha256": "1c24d7f6a5bd09b6416ebe0eea92d0ee4abc79c64335f949ba5de16811cfd8ad",
       "tool_count": 2
     },
     "root:codegraph": {
@@ -44,17 +44,17 @@
       },
       "profile": "root",
       "server": "codegraph",
-      "sha256": "288e21848cf2aa0f57312418473afbd45f4d34be40947c63f8cda4fcb0dbe700",
+      "sha256": "ddd214e24daaecbbfd2bfe31eae89efc87afc13ee5c841c94e6e12b893506779",
       "tool_count": 6
     },
     "root:context7": {
       "env": {},
       "profile": "root",
       "server": "context7",
-      "sha256": "ebe9c43df98bf86af56fe409aee441a1644fcdf9eb0c43cbd25cac411f0610dd",
+      "sha256": "1c24d7f6a5bd09b6416ebe0eea92d0ee4abc79c64335f949ba5de16811cfd8ad",
       "tool_count": 2
     }
   },
-  "mode": "fixtures",
+  "mode": "stdio",
   "schema_version": 1
 }

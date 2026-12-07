@@ -230,3 +230,72 @@ block_on_missing_tool = true
         res_disabled = gc.run_semgrep(tmp_path, files=["a.py"])
         assert res_disabled.status == "skipped_policy"
         assert res_disabled.blocking is False
+
+
+def test_gate_core_gitleaks_dir_mode_excludes_yani_shadow(tmp_path):
+    from yani_engine.core import _gate_core as gc
+
+    _init_git_repo(tmp_path, branch="dev")
+    fake_secret = "AIza" + "SyDummySecretValueForTesting1234567"
+    (tmp_path / "leak.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
+    shadow = tmp_path / ".yani" / "shadow_1"
+    shadow.mkdir(parents=True)
+    (shadow / "dup_leak.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
+
+    res = gc.run_gitleaks(tmp_path, mode="dir")
+    assert res.status == "failed"
+    assert res.blocking is True
+    assert res.finding_count == 1
+    assert not str(res.findings[0].get("File", "")).startswith(".yani/")
+
+
+def test_gate_core_fail_open_policy_does_not_block_on_failed(tmp_path):
+    from yani_engine.core import _gate_core as gc
+
+    (tmp_path / "policies").mkdir()
+    (tmp_path / "policies" / "yani-safety.toml").write_text(
+        """
+schema_version = "2.0"
+
+[gate_policy]
+scan_exclude_dirs = [".yani", ".git"]
+
+[gate_policy.gates.semgrep]
+enabled = true
+fail_mode = "fail_open"
+block_on_missing_tool = false
+""".lstrip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "bad.py").write_text("import subprocess\nsubprocess.run('ls', shell=True)\n", encoding="utf-8")
+    res = gc.run_semgrep(tmp_path, files=["bad.py"])
+    assert res.status == "failed"
+    assert res.blocking is False
+
+
+def test_engine_and_lite_plane_c_gate_structural_parity_and_exit_2(tmp_path):
+    from yani_engine.commands.audit_handler import run_pre_diff_plane_c_gate
+
+    _init_git_repo(tmp_path, branch="dev")
+    (tmp_path / "bad.py").write_text("import subprocess\nsubprocess.run('ls', shell=True)\n", encoding="utf-8")
+    subprocess.run(["git", "add", "bad.py"], cwd=tmp_path, check=True, capture_output=True)
+
+    blocked, engine_digest = run_pre_diff_plane_c_gate(tmp_path, files=["bad.py"])
+    assert blocked is True
+    engine_json = json.loads(engine_digest)
+
+    res_lite = subprocess.run(
+        [sys.executable, str(DIFF_AUDIT), "--plane-c", "bad.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_lite.returncode == 2
+    lite_json = json.loads(res_lite.stdout)
+
+    assert engine_json["ok"] is False
+    assert lite_json["ok"] is False
+    assert engine_json["blocking"] == lite_json["blocking"] is True
+    assert [g["gate"] for g in engine_json["gates"]] == [g["gate"] for g in lite_json["gates"]]
+    assert [g["status"] for g in engine_json["gates"]] == [g["status"] for g in lite_json["gates"]]

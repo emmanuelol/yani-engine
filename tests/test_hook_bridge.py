@@ -817,3 +817,32 @@ block_on_missing_tool = true
     b_unp, s_unp, _ = hook_bridge.check_socket_preinstall(tmp_path, "pip install 'unclosed")
     assert b_unp is True
     assert s_unp == "failed"
+
+    # 6. Scoped npm, PEP 508 extras, uv pip install, -r requirements.txt, and bare npm install
+    seen_pkgs = []
+
+    def _rec_score(eco, pkg):
+        seen_pkgs.append((eco, pkg))
+        return 0.9
+
+    b_scoped, s_scoped, _ = hook_bridge.check_socket_preinstall(
+        tmp_path, "npm install @upstash/context7-mcp@4.9.7", score_fn=_rec_score
+    )
+    assert b_scoped is False and s_scoped == "passed"
+    assert ("npm", "@upstash/context7-mcp") in seen_pkgs
+
+    b_ext, s_ext, _ = hook_bridge.check_socket_preinstall(
+        tmp_path, "uv pip install fastapi[standard]>=0.110", score_fn=_rec_score
+    )
+    assert b_ext is False and s_ext == "passed"
+    assert ("pypi", "fastapi") in seen_pkgs
+
+    b_req, s_req, _ = hook_bridge.check_socket_preinstall(
+        tmp_path, "pip install -r requirements.txt", score_fn=_rec_score
+    )
+    assert b_req is False and s_req == "passed"
+
+    b_bare, s_bare, _ = hook_bridge.check_socket_preinstall(
+        tmp_path, "npm install", score_fn=_rec_score
+    )
+    assert b_bare is False and s_bare == "passed"

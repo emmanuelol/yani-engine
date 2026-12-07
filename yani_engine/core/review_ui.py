@@ -143,11 +143,12 @@ async def batch_diff_review(
 
         rendered_difft = False
         difft_bin = shutil.which("difft")
-        if difft_bin:
+        if difft_bin and original_text != new_text:
             left_path = rollback_path if (rollback_path and os.path.exists(rollback_path)) else os.devnull
             try:
-                res = subprocess.run(
-                    [difft_bin, "--color=always", left_path, tmp_path],
+                res = await asyncio.to_thread(
+                    subprocess.run,
+                    [difft_bin, "--display=inline", "--color=always", left_path, tmp_path],
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -159,7 +160,10 @@ async def batch_diff_review(
                     console_diff.print(f"\n[bold cyan]Diff for {actual_filename}:[/bold cyan]")
                     console_diff.print(Text.from_ansi(res.stdout))
                     rendered_difft = True
-            except Exception:
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).debug("difft fallback to unified_diff: %s", exc)
                 rendered_difft = False
 
         if not rendered_difft:

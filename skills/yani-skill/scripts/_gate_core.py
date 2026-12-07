@@ -63,6 +63,16 @@ def _redact_obj(obj: Any) -> Any:
     return obj
 
 
+def _find_bundled_file(rel_path: str) -> Path | None:
+    """Resolve repo-bundled policy/ruleset files from both engine and lite script depths."""
+    here = Path(__file__).resolve()
+    for parent in here.parents[:5]:
+        candidate = parent / rel_path
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def load_gate_policy(repo_root: Path) -> dict[str, Any]:
     """Load [gate_policy] and [plane_t] from policies/yani-safety.toml (fail-closed on <3.11)."""
     if tomllib is None:
@@ -77,8 +87,8 @@ def load_gate_policy(repo_root: Path) -> dict[str, Any]:
 
     policy_path = repo_root / "policies" / "yani-safety.toml"
     if not policy_path.is_file():
-        bundled = Path(__file__).resolve().parent.parent.parent / "policies" / "yani-safety.toml"
-        if bundled.is_file():
+        bundled = _find_bundled_file("policies/yani-safety.toml")
+        if bundled is not None:
             policy_path = bundled
 
     if not policy_path.is_file():
@@ -91,7 +101,17 @@ def load_gate_policy(repo_root: Path) -> dict[str, Any]:
             "lite_script_stdout_max_chars": MAX_STDOUT_CHARS,
         }
 
-    data = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+    try:
+        data = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        return {
+            "fail_closed": True,
+            "note": f"invalid policy file: {exc}",
+            "scan_exclude_dirs": list(DEFAULT_EXCLUDE_DIRS),
+            "gates": {},
+            "cli_gate_ms": 45000,
+            "lite_script_stdout_max_chars": MAX_STDOUT_CHARS,
+        }
     gp = data.get("gate_policy", {}) if isinstance(data.get("gate_policy"), dict) else {}
     sb = data.get("span_budgets", {}) if isinstance(data.get("span_budgets"), dict) else {}
     pt = data.get("plane_t", {}) if isinstance(data.get("plane_t"), dict) else {}
@@ -146,7 +166,9 @@ def _write_evidence(
 
 
 def _is_excluded_path(path_str: str, exclude_dirs: list[str]) -> bool:
-    norm = path_str.replace("\\", "/").lstrip("./")
+    norm = path_str.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     parts = norm.split("/")
     return any(ex in parts for ex in exclude_dirs)
 
@@ -316,8 +338,8 @@ def run_semgrep(
         cfg_rel = str(cfg.get("config", "policies/semgrep-rules.yml"))
         cfg_path = repo_root / cfg_rel
         if not cfg_path.is_file():
-            bundled = Path(__file__).resolve().parent.parent.parent / cfg_rel
-            if bundled.is_file():
+            bundled = _find_bundled_file(cfg_rel)
+            if bundled is not None:
                 cfg_path = bundled
         cmd = [
             "semgrep",
