@@ -180,3 +180,52 @@ def test_verify_evidence_zero_commits_and_valid_repro(tmp_path):
     assert out["ok"] is True
     assert out["reproducible"] is True
     assert out["computed_at_head"] == sha
+
+
+def test_cochange_and_verify_evidence_handle_dangling_flags_and_error_propagation(tmp_path):
+    _init_git(tmp_path)
+    r_cc = subprocess.run(
+        [sys.executable, str(COCHANGE), "README.md", "--at"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert r_cc.returncode == 2
+    assert "error" in json.loads(r_cc.stdout)
+
+    r_ve = subprocess.run(
+        [sys.executable, str(VERIFY_EVIDENCE), "README.md", "--at"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert r_ve.returncode == 1
+    assert json.loads(r_ve.stdout)["ok"] is False
+
+    r_bad_at = subprocess.run(
+        [sys.executable, str(VERIFY_EVIDENCE), "README.md", "--at", "bad-sha"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert r_bad_at.returncode == 1
+    err_msg = json.loads(r_bad_at.stdout)["error"]
+    assert "revision desconocida" in err_msg
+
+
+def test_validate_plan_detects_dot_slash_overlap(tmp_path):
+    p = tmp_path / "plan.json"
+    p.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {"id": "T-01", "files_touched": ["src/a.py"], "verification": {"command": "pytest -q"}},
+                    {"id": "T-02", "files_touched": ["./src/a.py"], "verification": {"command": "pytest -q"}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = subprocess.run([sys.executable, str(VALIDATE_PLAN), str(p)], capture_output=True, text=True)
+    assert res.returncode == 1
+    assert any("Solapamiento" in e for e in json.loads(res.stdout)["errors"])

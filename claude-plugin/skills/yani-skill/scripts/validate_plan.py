@@ -7,6 +7,13 @@ import json
 import sys
 
 
+def _norm_rel_path(raw: str) -> str:
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 def _emit(valid: bool, errors: list[str]) -> int:
     print(json.dumps({"valid": valid, "errors": errors}, ensure_ascii=False, indent=2))
     return 0 if valid else 1
@@ -52,7 +59,7 @@ def main() -> int:
                 if not isinstance(f, str) or not f.strip():
                     errors.append(f"Tarea {label}: ruta inválida en 'files_touched'")
                     continue
-                norm = f.strip()
+                norm = _norm_rel_path(f)
                 if norm in seen:
                     errors.append(f"Solapamiento en '{norm}'")
                 seen.add(norm)

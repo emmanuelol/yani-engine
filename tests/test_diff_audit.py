@@ -57,7 +57,7 @@ def test_diff_audit_handles_staged_rename_in_working_tree(tmp_path):
 
     subprocess.run(["git", "mv", "tracked.py", "renamed.py"], cwd=tmp_path, check=True, capture_output=True)
     res = subprocess.run(
-        [sys.executable, str(DIFF_AUDIT), "renamed.py", "--base", "dev"],
+        [sys.executable, str(DIFF_AUDIT), "tracked.py", "renamed.py", "--base", "dev"],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -65,4 +65,27 @@ def test_diff_audit_handles_staged_rename_in_working_tree(tmp_path):
     assert res.returncode == 0, res.stdout + res.stderr
     out = json.loads(res.stdout)
     assert out["valid"] is True
+    assert "tracked.py" in out["actual"]
     assert "renamed.py" in out["actual"]
+
+
+def test_diff_audit_ignores_untracked_bootstrap_artifacts_and_quotepath(tmp_path):
+    _init_git_repo(tmp_path, branch="dev")
+    subprocess.run(["git", "checkout", "-b", "yani/T-03"], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "plan.json").write_text('{"tasks": []}\n', encoding="utf-8")
+    (tmp_path / "memory.md").write_text("# Memory\n", encoding="utf-8")
+    (tmp_path / ".yani" / "journal").mkdir(parents=True)
+    (tmp_path / ".yani" / "journal" / "index.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "café.py").write_text("x = 1\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [sys.executable, str(DIFF_AUDIT), "café.py", "--base", "dev"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    assert out["valid"] is True
+    assert out["actual"] == ["café.py"]
