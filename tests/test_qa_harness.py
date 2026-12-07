@@ -12,7 +12,8 @@ from yani_engine.core.orchestrator import LLMOrchestrator as YaniEngineCLI
 from yani_engine.core.review_ui import batch_diff_review
 
 @pytest.fixture(autouse=True)
-def setup_memory_md():
+def setup_memory_md(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     initial_content = """# yani_engine Memory
 ## Config
 - sandbox_mode: native

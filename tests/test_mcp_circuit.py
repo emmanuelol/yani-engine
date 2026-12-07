@@ -97,8 +97,13 @@ async def test_connect_mcp_rpc_timeout(tmp_path):
     orchestrator.mcp_sessions = {}
     orchestrator.mcp_locks = {}
 
+    def _wait_for_timeout(coro, *args, **kwargs):
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        raise asyncio.TimeoutError()
+
     with patch("os.path.exists", return_value=True), \
-         patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()), \
+         patch("asyncio.wait_for", side_effect=_wait_for_timeout), \
          patch("yani_engine.core.mcp_manager.stdio_client", side_effect=mock_stdio_cm), \
          patch("yani_engine.core.mcp_manager.ClientSession", side_effect=lambda *a, **k: MockSession()), \
          patch("yani_engine.core.mcp_manager.PersistentCircuitBreaker") as mock_cb_cls:

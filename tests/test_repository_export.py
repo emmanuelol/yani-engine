@@ -48,8 +48,11 @@ def test_lite_audit_export_includes_expected_files_and_excludes_binaries(tmp_pat
         "### FILE: tests/test_journal_stdlib.py",
         "### FILE: tests/test_journal_resilience.py",
         "### FILE: tests/test_lite_session_helpers.py",
+        "### FILE: tests/test_lite_scripts.py",
         "### FILE: tests/test_diff_audit.py",
         "### FILE: tests/test_adr_contracts.py",
+        "### FILE: tests/test_parity_gate.py",
+        "### FILE: tests/test_repo_hygiene_and_docs.py",
     ]
     for marker in expected_markers:
         assert marker in text, f"Missing marker: {marker}"

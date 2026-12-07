@@ -39,7 +39,8 @@ class MockLLMProvider(AbstractLLMProvider):
 from yani_engine.core.state import TaskRegistryState, update_task_registry_row, flush_task_registry
 
 @pytest.mark.asyncio
-async def test_update_task_registry_concurrency():
+async def test_update_task_registry_concurrency(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     state = TaskRegistryState()
     
     # 1. Setup mock memory.md with tasks
@@ -67,7 +68,10 @@ async def test_update_task_registry_concurrency():
         assert updated_tasks[t_id]["owner"] == f"worker-{t_id}"
         
 @pytest.mark.asyncio
-async def test_mock_llm_provider():
+async def test_mock_llm_provider(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with open("memory.md", "w", encoding="utf-8") as f:
+        f.write("## Task Registry\n| Task ID | Title | Type | Status | Owner | Deps | Session | Checkpoint |\n|---|---|---|---|---|---|---|---|\n| T-001 | Mock Task | test | pending | — | none | session1 | none |\n")
     from yani_engine.core.task_executor import TaskExecutor
     provider = MockLLMProvider()
     orchestrator = LLMOrchestrator()
@@ -82,7 +86,8 @@ async def test_mock_llm_provider():
     assert len(provider.messages_sent) > 0
 
 @pytest.mark.asyncio
-async def test_wave_planner():
+async def test_wave_planner(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     from yani_engine.core.planner import WavePlanner
     
     with open("memory.md", "w") as f:

@@ -24,8 +24,11 @@ LITE_AUDIT_PATHS = [
     "tests/test_journal_stdlib.py",
     "tests/test_journal_resilience.py",
     "tests/test_lite_session_helpers.py",
+    "tests/test_lite_scripts.py",
     "tests/test_diff_audit.py",
     "tests/test_adr_contracts.py",
+    "tests/test_parity_gate.py",
+    "tests/test_repo_hygiene_and_docs.py",
 ]
 
 EXCLUDE_DIRS = {

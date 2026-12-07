@@ -53,3 +53,9 @@ def test_docs_numbering_sequence_and_markdown_links():
                 continue
             resolved = (src.parent / rel).resolve()
             assert resolved.exists(), f"Dead link in {src.name}: {target}"
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "docs/02-configuration.md" in readme_text
+
+    memory_text = (REPO_ROOT / "memory.md").read_text(encoding="utf-8")
+    assert "| Task ID | Title | Type | Status |" in memory_text

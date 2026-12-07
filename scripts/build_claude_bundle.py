@@ -201,6 +201,8 @@ def _collect_expected_files(version: str) -> dict[str, tuple[bytes, bool]]:
 def build_bundle() -> int:
     version = _read_ssot_version()
     ver_errors = _check_manifest_versions(version)
+    cmd_errors, _ = _check_plugin_commands()
+    ver_errors.extend(cmd_errors)
     if ver_errors:
         print(json.dumps({"ok": False, "errors": ver_errors}))
         return 1
