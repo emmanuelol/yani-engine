@@ -1,6 +1,123 @@
-# yani-engine Gemini CLI extension safety policy
-# Tier 2 extension rules: destructive commands only (no allow rules, no yolo overrides,
-# no ask_user on git commit or pytest so headless -p runs stay unblocked).
+# yani-engine Unified Policy & Gemini CLI Extension Safety Policy (Schema v2.0)
+# Single Source of Truth for Plane A/B/C/T governance and Tier 2 extension rules.
+
+schema_version = "2.0"
+
+[blast_radius]
+max_union_symbols = 20
+merge_strategy = "union"
+canonical_identity = "repo_relpath::qualified_name"
+diagnostics_hop_depth = 1
+escalate_transitive_on_export_change = true
+
+[span_budgets]
+warmup_ms = 60000
+query_ms = 5000
+diagnostics_sweep_ms = 30000
+cli_gate_ms = 45000
+
+[gate_policy]
+scan_exclude_dirs = [".yani", ".git"]
+
+[gate_policy.gates.gitleaks]
+enabled = true
+mode = "git"
+redact = true
+fail_mode = "fail_closed"
+block_on_missing_tool = true
+
+[gate_policy.gates.semgrep]
+enabled = true
+config = "policies/semgrep-rules.yml"
+metrics = "off"
+fail_mode = "fail_closed"
+block_on_missing_tool = true
+
+[gate_policy.gates.trivy]
+enabled = true
+skip_db_update = true
+fail_mode = "fail_closed"
+block_on_missing_tool = true
+
+[gate_policy.gates.socket_preinstall]
+enabled = true
+min_supply_chain_score = 0.65
+block_on_missing_credentials = false
+fail_mode = "fail_closed"
+block_on_missing_tool = false
+
+[gate_policy.gates.ast_grep_policy]
+enabled = true
+fail_mode = "fail_closed"
+block_on_missing_tool = false
+
+[mcp_security]
+pin_server_env = true
+hash_lockfile = ".mcp.hashes.json"
+
+[mcp_servers.codegraph]
+fail_mode = "fail_closed"
+span_budget_class = "query"
+max_output_chars = 8000
+allowed_tools = [
+  "codegraph_explore",
+  "codegraph_node",
+  "codegraph_impact",
+  "codegraph_callers",
+  "codegraph_callees",
+  "codegraph_status",
+]
+
+[mcp_servers.mcp_language_server]
+fail_mode = "fail_closed"
+span_budget_class = "diagnostics_sweep"
+max_output_chars = 8000
+allowed_tools = [
+  "definition",
+  "references",
+  "hover",
+  "diagnostics",
+]
+blocked_tools = [
+  "edit_file",
+  "rename_symbol",
+]
+
+[mcp_servers.context7]
+fail_mode = "fail_open"
+span_budget_class = "query"
+max_output_chars = 8000
+allowed_tools = [
+  "resolve-library-id",
+  "get-library-docs",
+]
+
+[mcp_servers.deepwiki]
+fail_mode = "fail_open"
+span_budget_class = "query"
+max_output_chars = 8000
+allow_private_repo_queries = false
+allowed_tools = [
+  "read_wiki_structure",
+  "read_wiki_contents",
+  "ask_question",
+]
+
+[plane_t]
+lite_script_stdout_max_chars = 1200
+targeted_test_selection = true
+worker_code_context_max_tokens = 8000
+task_input_ceiling_tokens = 48000
+anthropic_interactive_cache_ttl = "1h"
+gemini_explicit_cache_min_tokens = 4096
+
+[fastmcp_server]
+transport = "stdio"
+host = "127.0.0.1"
+port = 8765
+authz_mode = "read_verify_only"
+
+# --- Legacy Tier 2 Gemini CLI Extension Rules (destructive commands only) ---
 
 [[rule]]
 toolName = "run_shell_command"

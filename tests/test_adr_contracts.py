@@ -1,4 +1,4 @@
-"""Contract verification tests for ADR-001, ADR-002, and ADR-003."""
+"""Contract verification tests for ADR-001, ADR-002, ADR-003, and ADR-004."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ADR_001 = REPO_ROOT / "docs" / "adrs" / "ADR-001-memory-md-over-sqlite.md"
 ADR_002 = REPO_ROOT / "docs" / "adrs" / "ADR-002-multi-host-contracts.md"
 ADR_003 = REPO_ROOT / "docs" / "adrs" / "ADR-003-durable-session-journal.md"
+ADR_004 = REPO_ROOT / "docs" / "adrs" / "ADR-004-four-plane-mcp-and-token-budgets.md"
 PASSIVE_SKILLS_WITHOUT_COMMANDS = {"caveman", "obsidian-markdown"}
 
 
@@ -106,3 +107,28 @@ def test_five_manifest_version_ssot_and_ownership():
     assert gemini_ext["version"] == ssot_version
     assert marketplace["plugins"][0]["version"] == ssot_version
     assert claude_plugin["version"] == ssot_version
+
+
+def test_adr_004_exists_and_freezes_four_plane_contracts():
+    assert ADR_004.is_file(), "ADR-004-four-plane-mcp-and-token-budgets.md must exist"
+    text = ADR_004.read_text(encoding="utf-8")
+
+    assert "**Accepted**" in text or "Status: Accepted" in text or "Accepted" in text
+    for plane in ("Plane A", "Plane B", "Plane C", "Plane T"):
+        assert plane in text, f"Missing {plane} in ADR-004"
+
+    # Six normative rules
+    assert "iff the engine or a hook calls it" in text or "iff engine or hook calls it" in text
+    assert "|AST ∪ LSP|" in text or "AST ∪ LSP" in text
+    assert "repo_relpath::qualified_name" in text
+    assert "GateStatus" in text
+    for st in ("passed", "failed", "skipped_missing_tool", "skipped_policy"):
+        assert st in text
+    assert "byte-stable" in text
+    assert "append-only" in text
+    assert "O(1)" in text
+    assert "version-pinned" in text
+    assert "runtime-hash-pinned" in text
+    assert "McpPolicyGuard" in text
+    assert "policies/yani-safety.toml" in text
+    assert ".mcp.hashes.json" in text

@@ -137,7 +137,13 @@ async def test_mcp_manager_telemetry_integration(tmp_path):
     locks = {}
     cfg = SimpleNamespace(max_parallel_tasks=2)
 
-    wrapper = create_mcp_wrapper("test_srv", mock_tool, sessions, locks, cfg)
+    from yani_engine.core.mcp_policy import McpPolicyGuard, McpServerPolicy
+
+    guard = McpPolicyGuard(
+        policies={"test_srv": McpServerPolicy(server="test_srv", allowed_tools=("find_references",))},
+        require_lockfile_pin=False,
+    )
+    wrapper = create_mcp_wrapper("test_srv", mock_tool, sessions, locks, cfg, policy_guard=guard)
     res = await wrapper(query="TestClass")
     assert res == "Tool result payload"
 

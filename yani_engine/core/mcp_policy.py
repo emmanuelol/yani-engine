@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Runtime MCP governance: schema hash pinning, tool whitelists, and bounded envelopes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import tomllib
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+ENGINE_ROOT = Path(__file__).resolve().parent.parent.parent
+_SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _safe_path_segment(value: str) -> str:
+    cleaned = _SAFE_SEGMENT_RE.sub("_", value).strip("._")
+    return cleaned or "unknown"
+
+DEFAULT_SPAN_BUDGETS_MS: dict[str, int] = {
+    "warmup": 60000,
+    "query": 5000,
+    "diagnostics_sweep": 30000,
+    "cli_gate": 45000,
+}
+
+
+class GateStatus(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    SKIPPED_MISSING_TOOL = "skipped_missing_tool"
+    SKIPPED_POLICY = "skipped_policy"
+
+
+class FailMode(StrEnum):
+    FAIL_CLOSED = "fail_closed"
+    FAIL_OPEN = "fail_open"
+
+
+class SpanBudgetClass(StrEnum):
+    WARMUP = "warmup"
+    QUERY = "query"
+    DIAGNOSTICS_SWEEP = "diagnostics_sweep"
+    CLI_GATE = "cli_gate"
+
+
+class RuntimeSchemaPinError(RuntimeError):
+    """Raised when an MCP server's live tool surface violates hash or whitelist pins."""
+
+
+class McpServerPolicy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    server: str
+    fail_mode: FailMode = FailMode.FAIL_CLOSED
+    span_budget_class: SpanBudgetClass = SpanBudgetClass.QUERY
+    max_output_chars: int = 8000
+    allowed_tools: tuple[str, ...] = ()
+    blocked_tools: tuple[str, ...] = ()
+    allow_private_repo_queries: bool = True
+
+
+class ToolEnvelope(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    server: str
+    tool: str
+    status: str
+    content: str = ""
+    truncated: bool = False
+    emitted_chars: int = 0
+    total_chars: int = 0
+    artifact_ref: str | None = None
+
+
+def _tool_name(tool: Any) -> str:
+    if isinstance(tool, dict):
+        return str(tool.get("name", ""))
+    return str(getattr(tool, "name", ""))
+
+
+def _normalize_tool(tool: Any) -> dict[str, Any]:
+    if isinstance(tool, dict):
+        schema = tool.get("inputSchema", tool.get("input_schema", {}))
+        return {
+            "name": str(tool.get("name", "")),
+            "description": str(tool.get("description", "")),
+            "inputSchema": schema if schema is not None else {},
+        }
+    schema = getattr(tool, "inputSchema", getattr(tool, "input_schema", {}))
+    return {
+        "name": str(getattr(tool, "name", "")),
+        "description": str(getattr(tool, "description", "")),
+        "inputSchema": schema if schema is not None else {},
+    }
+
+
+def compute_tool_schema_hash(tools: list[Any], env: dict[str, str] | None = None) -> str:
+    """Compute canonical SHA-256 over sorted tool schemas and sorted surface-shaping env."""
+    normalized_tools = sorted(
+        (_normalize_tool(t) for t in tools),
+        key=lambda item: item["name"],
+    )
+    sorted_env = {str(k): str(v) for k, v in sorted((env or {}).items())}
+    payload = json.dumps(
+        {"tools": normalized_tools, "env": sorted_env},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class McpPolicyGuard:
+    """Enforces MCP tool whitelists, runtime schema hash pins, and bounded outputs."""
+
+    def __init__(
+        self,
+        policies: dict[str, McpServerPolicy] | None = None,
+        lockfile_hashes: dict[str, str] | None = None,
+        span_budgets_ms: dict[str, int] | None = None,
+        evidence_dir: Path | None = None,
+        require_lockfile_pin: bool = True,
+    ) -> None:
+        self._policies: dict[str, McpServerPolicy] = dict(policies or {})
+        self._lockfile_hashes: dict[str, str] = dict(lockfile_hashes or {})
+        self._span_budgets_ms: dict[str, int] = dict(DEFAULT_SPAN_BUDGETS_MS)
+        if span_budgets_ms:
+            self._span_budgets_ms.update(span_budgets_ms)
+        self._evidence_dir: Path = evidence_dir or (Path.cwd() / ".yani" / "evidence")
+        self._require_lockfile_pin: bool = require_lockfile_pin
+        self._session: dict[str, str] = {}
+
+    @classmethod
+    def from_repo(cls, repo_root: Path) -> McpPolicyGuard:
+        """Load policy & lockfile from repo_root, falling back to bundled ENGINE_ROOT."""
+        policies: dict[str, McpServerPolicy] = {}
+        span_budgets = dict(DEFAULT_SPAN_BUDGETS_MS)
+        lockfile_hashes: dict[str, str] = {}
+        lockfile_rel = ".mcp.hashes.json"
+
+        toml_path = repo_root / "policies" / "yani-safety.toml"
+        if not toml_path.is_file():
+            toml_path = ENGINE_ROOT / "policies" / "yani-safety.toml"
+
+        if toml_path.is_file():
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            sb = data.get("span_budgets", {})
+            if isinstance(sb, dict):
+                for cls_key in ("warmup", "query", "diagnostics_sweep", "cli_gate"):
+                    val = sb.get(f"{cls_key}_ms")
+                    if isinstance(val, int) and val > 0:
+                        span_budgets[cls_key] = val
+
+            mcp_sec = data.get("mcp_security", {})
+            if isinstance(mcp_sec, dict) and isinstance(mcp_sec.get("hash_lockfile"), str):
+                lockfile_rel = mcp_sec["hash_lockfile"]
+
+            servers = data.get("mcp_servers", {})
+            if isinstance(servers, dict):
+                for srv_name, cfg in servers.items():
+                    if not isinstance(cfg, dict):
+                        continue
+                    policies[srv_name] = McpServerPolicy(
+                        server=srv_name,
+                        fail_mode=FailMode(cfg.get("fail_mode", "fail_closed")),
+                        span_budget_class=SpanBudgetClass(
+                            cfg.get("span_budget_class", "query")
+                        ),
+                        max_output_chars=int(cfg.get("max_output_chars", 8000)),
+                        allowed_tools=tuple(cfg.get("allowed_tools", ())),
+                        blocked_tools=tuple(cfg.get("blocked_tools", ())),
+                        allow_private_repo_queries=bool(
+                            cfg.get("allow_private_repo_queries", True)
+                        ),
+                    )
+
+        lock_path = repo_root / lockfile_rel
+        if not lock_path.is_file():
+            lock_path = ENGINE_ROOT / lockfile_rel
+        if lock_path.is_file():
+            raw_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            entries = raw_lock.get("hashes", raw_lock) if isinstance(raw_lock, dict) else {}
+            if isinstance(entries, dict):
+                for k, v in entries.items():
+                    if isinstance(v, str):
+                        lockfile_hashes[k] = v
+                    elif isinstance(v, dict) and isinstance(v.get("sha256"), str):
+                        lockfile_hashes[k] = v["sha256"]
+
+        return cls(
+            policies=policies,
+            lockfile_hashes=lockfile_hashes,
+            span_budgets_ms=span_budgets,
+            evidence_dir=repo_root / ".yani" / "evidence",
+        )
+
+    def get_policy(self, server: str) -> McpServerPolicy | None:
+        return self._policies.get(server)
+
+    def timeout_ms_for(self, server: str) -> int:
+        policy = self._policies.get(server)
+        budget_cls = policy.span_budget_class.value if policy else SpanBudgetClass.QUERY.value
+        return self._span_budgets_ms.get(budget_cls, DEFAULT_SPAN_BUDGETS_MS["query"])
+
+    def verify_and_filter_tools(
+        self,
+        server: str,
+        tools: list[Any],
+        *,
+        env: dict[str, str] | None = None,
+        profile: str = "root",
+    ) -> list[Any]:
+        """Verify lockfile + session hash pins, enforce whitelist, and sort tools."""
+        policy = self._policies.get(server)
+        if policy is None:
+            raise RuntimeSchemaPinError(f"Unconfigured MCP server denied: {server}")
+
+        schema_hash = compute_tool_schema_hash(tools, env)
+
+        lock_key = f"{profile}:{server}"
+        expected = self._lockfile_hashes.get(lock_key) or self._lockfile_hashes.get(server)
+        if expected is None:
+            if self._require_lockfile_pin and policy.fail_mode == FailMode.FAIL_CLOSED:
+                raise RuntimeSchemaPinError(
+                    f"Missing lockfile hash pin for fail_closed server {lock_key}"
+                )
+        elif schema_hash != expected:
+            raise RuntimeSchemaPinError(
+                f"Lockfile hash mismatch for {lock_key}: expected {expected}, got {schema_hash}"
+            )
+
+        prev = self._session.get(server)
+        if prev is not None and schema_hash != prev:
+            raise RuntimeSchemaPinError(
+                f"Mid-session schema drift for {server}: expected {prev}, got {schema_hash}"
+            )
+        self._session[server] = schema_hash
+
+        blocked = set(policy.blocked_tools)
+        allowed = set(policy.allowed_tools)
+        present_names = {_tool_name(t) for t in tools}
+
+        if policy.fail_mode == FailMode.FAIL_CLOSED and allowed:
+            missing = sorted(allowed - present_names)
+            if missing:
+                raise RuntimeSchemaPinError(
+                    f"Missing whitelisted tools on fail_closed server {server}: {missing}"
+                )
+
+        filtered = [
+            t
+            for t in tools
+            if _tool_name(t) not in blocked and (not allowed or _tool_name(t) in allowed)
+        ]
+        return sorted(filtered, key=_tool_name)
+
+    def authorize_call(
+        self,
+        server: str,
+        tool: str,
+        args: dict[str, Any] | None = None,
+    ) -> None:
+        """Raise PermissionError if server/tool is not authorized by policy."""
+        del args
+        policy = self._policies.get(server)
+        if policy is None:
+            raise PermissionError(f"Unconfigured MCP server denied: {server}")
+        if tool in policy.blocked_tools:
+            raise PermissionError(f"Tool explicitly blocked by policy: {server}.{tool}")
+        if policy.allowed_tools and tool not in policy.allowed_tools:
+            raise PermissionError(f"Tool not in whitelist for {server}: {tool}")
+
+    def bound_output(
+        self,
+        server: str,
+        tool: str,
+        raw_text: str,
+        *,
+        max_output_chars: int | None = None,
+        evidence_dir: Path | None = None,
+    ) -> ToolEnvelope:
+        """Bound tool output to max_output_chars, offloading full text to .yani/evidence/."""
+        policy = self._policies.get(server)
+        limit = max(
+            int(
+                max_output_chars
+                if max_output_chars is not None
+                else (policy.max_output_chars if policy else 8000)
+            ),
+            0,
+        )
+        total = len(raw_text)
+        if total <= limit:
+            return ToolEnvelope(
+                server=server,
+                tool=tool,
+                status="ok",
+                content=raw_text,
+                truncated=False,
+                emitted_chars=total,
+                total_chars=total,
+                artifact_ref=None,
+            )
+
+        target_dir = (evidence_dir or self._evidence_dir).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:12]
+        filename = f"{_safe_path_segment(server)}_{_safe_path_segment(tool)}_{digest}.txt"
+        artifact_path = (target_dir / filename).resolve()
+        if not artifact_path.is_relative_to(target_dir):
+            raise ValueError(f"Artifact path escapes evidence directory: {artifact_path}")
+        artifact_path.write_text(raw_text, encoding="utf-8")
+        artifact_ref = str(artifact_path)
+
+        marker = f"\n...[TRUNCATED: {artifact_ref}]...\n"
+        remaining = max(limit - len(marker), 0)
+        head_len = int(remaining * 0.65)
+        tail_len = remaining - head_len
+        tail = raw_text[-tail_len:] if tail_len > 0 else ""
+        bounded = (raw_text[:head_len] + marker + tail)[:limit]
+
+        return ToolEnvelope(
+            server=server,
+            tool=tool,
+            status="ok",
+            content=bounded,
+            truncated=True,
+            emitted_chars=len(bounded),
+            total_chars=total,
+            artifact_ref=artifact_ref,
+        )

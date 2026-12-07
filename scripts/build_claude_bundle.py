@@ -225,6 +225,41 @@ def build_bundle() -> int:
     return 0
 
 
+def _check_codegraph_env_parity() -> list[str]:
+    """Ensure mcpServers.codegraph.env and --no-telemetry match across all three host configs."""
+    errors: list[str] = []
+    configs = {
+        ".mcp.json": ROOT / ".mcp.json",
+        "claude-plugin/.mcp.json": BUNDLE_DIR / ".mcp.json",
+        "gemini-extension.json": ROOT / "gemini-extension.json",
+    }
+    envs: dict[str, dict[str, Any]] = {}
+    for label, path in configs.items():
+        if not path.is_file():
+            errors.append(f"Missing host config for codegraph parity check: {label}")
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        cg = data.get("mcpServers", {}).get("codegraph", {})
+        args = cg.get("args", [])
+        if "--no-telemetry" not in args:
+            errors.append(f"{label}: codegraph.args missing --no-telemetry")
+        env = cg.get("env")
+        if not isinstance(env, dict):
+            errors.append(f"{label}: codegraph.env must be a dict")
+            continue
+        envs[label] = env
+
+    if len(envs) == len(configs):
+        baseline_label = ".mcp.json"
+        baseline = envs[baseline_label]
+        for label, env in envs.items():
+            if env != baseline:
+                errors.append(
+                    f"codegraph.env divergence between {baseline_label} ({baseline}) and {label} ({env})"
+                )
+    return errors
+
+
 def check_bundle() -> int:
     errors: list[str] = []
 
@@ -235,6 +270,7 @@ def check_bundle() -> int:
     errors.extend(_check_manifest_versions(version))
     cmd_errors, command_count = _check_plugin_commands()
     errors.extend(cmd_errors)
+    errors.extend(_check_codegraph_env_parity())
 
     if not BUNDLE_DIR.is_dir() or BUNDLE_DIR.is_symlink():
         errors.append("claude-plugin/ directory missing or is symlink")

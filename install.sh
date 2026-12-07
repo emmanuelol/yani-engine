@@ -10,6 +10,7 @@ DO_GEMINI_EXT=false
 DO_GEMINI_SKILLS=false
 DO_CLAUDE_PLUGIN=false
 DO_DOCKER_TEST=false
+DRY_RUN=false
 
 usage() {
     cat <<'EOF'
@@ -23,6 +24,7 @@ Options:
   --gemini-skill-only   Install portable skills into ~/.gemini/skills/ without global hooks/MCPs
   --claude-plugin       Build & validate Ruta B Claude Code bundle (claude-plugin/) and install
   --docker-test         Build yani-engine:test (Dockerfile.test) and run full validation suite
+  --dry-run             Print actions without modifying filesystem or building images
   -h, --help            Show this help message
 EOF
 }
@@ -37,6 +39,7 @@ else
             --gemini-skill-only) DO_GEMINI_SKILLS=true ;;
             --claude-plugin) DO_CLAUDE_PLUGIN=true ;;
             --docker-test) DO_DOCKER_TEST=true ;;
+            --dry-run) DRY_RUN=true ;;
             -h|--help) usage; exit 0 ;;
             *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
         esac
@@ -47,6 +50,10 @@ fi
 install_agy() {
     echo "🐩 Installing yani-engine globally for Antigravity (agy)..."
     local PLUGIN_DIR="$HOME/.gemini/config/plugins/yani-engine"
+    if [ "$DRY_RUN" = true ]; then
+        echo "[dry-run] Would install yani-engine into $PLUGIN_DIR and build yani-base:latest"
+        return 0
+    fi
 
     if [ -d "$PLUGIN_DIR" ]; then
         echo "🧹 Removing previous global installation..."
@@ -89,6 +96,10 @@ install_agy() {
 
 install_gemini_extension() {
     echo "💎 Linking yani-engine as Gemini CLI extension..."
+    if [ "$DRY_RUN" = true ]; then
+        echo "[dry-run] Would validate and link Gemini CLI extension at $REPO_DIR"
+        return 0
+    fi
     if ! command -v gemini >/dev/null 2>&1; then
         echo "❌ Error: gemini CLI not found in PATH." >&2
         exit 1
@@ -101,6 +112,10 @@ install_gemini_extension() {
 install_gemini_skills_only() {
     echo "🧩 Installing portable yani-engine skills into ~/.gemini/skills/..."
     local TARGET_DIR="$HOME/.gemini/skills"
+    if [ "$DRY_RUN" = true ]; then
+        echo "[dry-run] Would install skills from $REPO_DIR/skills/ into $TARGET_DIR"
+        return 0
+    fi
     mkdir -p "$TARGET_DIR"
     for skill_dir in "$REPO_DIR"/skills/*/; do
         local name
@@ -113,6 +128,10 @@ install_gemini_skills_only() {
 
 install_claude_plugin() {
     echo "🤖 Building & validating Ruta B Claude Code plugin bundle..."
+    if [ "$DRY_RUN" = true ]; then
+        echo "[dry-run] Would build and validate claude-plugin bundle at $REPO_DIR/claude-plugin"
+        return 0
+    fi
     python3 "$REPO_DIR/scripts/build_claude_bundle.py"
     python3 "$REPO_DIR/scripts/build_claude_bundle.py" --check
 
@@ -129,6 +148,10 @@ install_claude_plugin() {
 
 run_docker_test() {
     echo "🧪 Building yani-engine:test (Dockerfile.test) and running full validation suite..."
+    if [ "$DRY_RUN" = true ]; then
+        echo "[dry-run] Would build yani-engine:test and run validation suite"
+        return 0
+    fi
     docker build -f "$REPO_DIR/Dockerfile.test" -t yani-engine:test "$REPO_DIR"
     docker run --rm -v "$REPO_DIR:/workspace" yani-engine:test python3 /workspace/scripts/check_deps_parity.py
     docker run --rm -v "$REPO_DIR:/workspace" yani-engine:test python3 /workspace/scripts/build_claude_bundle.py --check

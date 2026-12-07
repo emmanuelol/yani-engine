@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 import json
 import os
 import re
@@ -20,6 +21,7 @@ def test_install_sh_exits_zero_for_non_last_flag(tmp_path):
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert (fake_home / ".gemini" / "skills" / "yani-skill" / "SKILL.md").is_file()
@@ -53,8 +55,86 @@ def test_build_claude_bundle_check_verifies_manifests_and_commands():
         [sys.executable, str(REPO_ROOT / "scripts" / "build_claude_bundle.py"), "--check"],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
     payload = json.loads(res.stdout)
     assert payload["ok"] is True
     assert payload.get("command_count") == 11
+
+
+def test_install_sh_dry_run_does_not_write_files(tmp_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = dict(os.environ, HOME=str(fake_home))
+    res = subprocess.run(
+        ["bash", str(INSTALL_SH), "--gemini-skill-only", "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert not (fake_home / ".gemini" / "skills").exists()
+
+
+def test_hook_bridge_load_safety_policy_reads_v2_and_legacy_rules(tmp_path):
+    sys.path.insert(0, str(REPO_ROOT / "skills" / "yani-skill" / "scripts"))
+    try:
+        import hook_bridge
+    finally:
+        sys.path.pop(0)
+
+    policy_dir = tmp_path / "policies"
+    policy_dir.mkdir()
+    (policy_dir / "yani-safety.toml").write_text(
+        """
+schema_version = "2.0"
+
+[gate_policy.gates.gitleaks]
+enabled = true
+fail_mode = "fail_closed"
+
+[mcp_servers.codegraph]
+fail_mode = "fail_closed"
+allowed_tools = ["codegraph_explore"]
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "rm -rf"
+decision = "ask_user"
+priority = 800
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    loaded = hook_bridge.load_safety_policy(tmp_path)
+    assert loaded["schema_version"] == "2.0"
+    assert loaded["fail_closed"] is False
+    assert loaded["gate_policy"]["gates"]["gitleaks"]["fail_mode"] == "fail_closed"
+    assert loaded["mcp_servers"]["codegraph"]["allowed_tools"] == ["codegraph_explore"]
+    assert len(loaded["rule"]) == 1
+
+    # C1 fail-closed when tomllib is None
+    orig_tomllib = hook_bridge.tomllib
+    hook_bridge.tomllib = None
+    try:
+        fc = hook_bridge.load_safety_policy(tmp_path)
+        assert fc["fail_closed"] is True
+        assert fc["error"] == "python>=3.11 required"
+    finally:
+        hook_bridge.tomllib = orig_tomllib
+
+
+def test_real_policies_yani_safety_toml_v2_contract():
+    raw = SAFETY_TOML.read_text(encoding="utf-8")
+    for forbidden in ("find_symbol", "query-docs", "protect"):
+        assert forbidden not in raw, f"Forbidden/deprecated name in yani-safety.toml: {forbidden}"
+
+    data = tomllib.loads(raw)
+    assert data["schema_version"] == "2.0"
+    gates = data["gate_policy"]["gates"]
+    assert gates
+    for gate_name, gate_cfg in gates.items():
+        assert "fail_mode" in gate_cfg, f"{gate_name} missing fail_mode"
+        assert "block_on_missing_tool" in gate_cfg, f"{gate_name} missing block_on_missing_tool"
