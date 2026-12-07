@@ -48,6 +48,9 @@ def test_adr_003_exists_and_freezes_durable_contracts():
     assert "recovered_truncated_bytes" in text
     assert "50 MB" in text or "50MB" in text
     assert "archive/" in text
+    assert "900" in text
+    assert "referenced_blobs" in text
+    assert "S-hook-" in text
 
 
 def test_adr_002_amended_for_bounded_journal_writes():
