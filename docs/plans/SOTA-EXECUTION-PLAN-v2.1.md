@@ -10,11 +10,11 @@
 |---|---|---|---|---|
 | **Phase 0** | Four-Plane ADR, Unified Policy Contract & Runtime MCP Guard | T1–T9 | Done | `9 / 9` |
 | **Phase 1** | Container Toolchain & Plane-C Dual-Mode Deterministic Gates | T10–T17 | Done | `8 / 8` |
-| **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Not Started | `0 / 4` |
+| **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Done | `4 / 4` |
 | **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Not Started | `0 / 6` |
 | **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Not Started | `0 / 4` |
 | **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Not Started | `0 / 4` |
-| **Total** | | **T1–T35** | **49%** | **`17 / 35`** |
+| **Total** | | **T1–T35** | **60%** | **`21 / 35`** |
 
 ### Quick Checklist
 
@@ -38,10 +38,10 @@
   - [x] Task 16: Add Credential-Aware Socket Pre-Install Gate to `hook_bridge.py` (`C4`)
   - [x] Task 17: Complete Gate-Matrix Tests & Rebuild `claude-plugin/` Bundle
 - **Phase 2:**
-  - [ ] Task 18: Bake `mcp-language-server` + Language Server & Author `profiles/lsp.mcp.json`
-  - [ ] Task 19: Implement Canonical `SymbolRef` & Union Consensus in `planner.py`
-  - [ ] Task 20: Add Warmup Span in `start` & Worktree Env Injection in `sandbox.py`
-  - [ ] Task 21: Implement Scoped Post-Edit Diagnostics Sweep & Unit Tests
+  - [x] Task 18: Bake `mcp-language-server` + Language Server & Author `profiles/lsp.mcp.json`
+  - [x] Task 19: Implement Canonical `SymbolRef` & Union Consensus in `planner.py`
+  - [x] Task 20: Add Warmup Span in `start` & Worktree Env Injection in `sandbox.py`
+  - [x] Task 21: Implement Scoped Post-Edit Diagnostics Sweep & Unit Tests
 - **Phase 3:**
   - [ ] Task 22: Enforce Cache-Safe Static Prefix & Provider Caching Metadata
   - [ ] Task 23: Upgrade `context_assembler.py` to Radius-Scoped Progressive Disclosure
@@ -285,7 +285,7 @@ Phase 2 upgrades `yani_engine/core/planner.py` from AST-only blast-radius estima
 
 ### (C) Execution Action Plan
 
-### - [ ] Task 18: Bake `mcp-language-server` + Language Server & Author `profiles/lsp.mcp.json`
+### - [x] Task 18: Bake `mcp-language-server` + Language Server & Author `profiles/lsp.mcp.json`
 
 * **Target File:** `Dockerfile`, `Dockerfile.test`, `profiles/lsp.mcp.json`
 * **Location:** Binary installation layer in both Dockerfiles; new `profiles/lsp.mcp.json`
@@ -293,7 +293,7 @@ Phase 2 upgrades `yani_engine/core/planner.py` from AST-only blast-radius estima
 * **Definition of Done (DoD):** Both binaries resolve on `PATH` inside `yani-test`, `profiles/lsp.mcp.json` validates against `McpPolicyGuard`, and `edit_file`/`rename_symbol` raise `PermissionError`.
 * **Validation Method:** `docker build -f Dockerfile.test -t yani-test . && docker run --rm --network=none yani-test sh -c "command -v mcp-language-server && (command -v basedpyright-langserver || command -v pyright-langserver)"`
 
-### - [ ] Task 19: Implement Canonical `SymbolRef` & Union Consensus in `planner.py`
+### - [x] Task 19: Implement Canonical `SymbolRef` & Union Consensus in `planner.py`
 
 * **Target File:** `yani_engine/core/planner.py`, `yani_engine/core/telemetry.py`, `tests/test_graph_and_schema_integrity.py`, `tests/test_telemetry.py`
 * **Location:** Blast-radius computation in `planner.py`; metric registration in `telemetry.py`; append consensus assertions to existing test files
@@ -301,7 +301,7 @@ Phase 2 upgrades `yani_engine/core/planner.py` from AST-only blast-radius estima
 * **Definition of Done (DoD):** Identical AST/LSP symbols collapse to one canonical key, union `> 20` blocks, disagreement metric increments, and runtime LSP failure fails closed.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_graph_and_schema_integrity.py tests/test_telemetry.py -v`
 
-### - [ ] Task 20: Add Warmup Span in `start` & Worktree Env Injection in `sandbox.py`
+### - [x] Task 20: Add Warmup Span in `start` & Worktree Env Injection in `sandbox.py`
 
 * **Target File:** `yani_engine/commands/handlers.py`, `yani_engine/core/sandbox.py`, `tests/test_sandbox_worktree_resilience.py`
 * **Location:** `start` handler in `handlers.py`; worktree subprocess env builder in `sandbox.py`; worktree env tests in `test_sandbox_worktree_resilience.py`
@@ -309,7 +309,7 @@ Phase 2 upgrades `yani_engine/core/planner.py` from AST-only blast-radius estima
 * **Definition of Done (DoD):** Post-warmup queries complete within `5000ms` on fixture repos and parallel worktrees never spawn duplicate CodeGraph daemons.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_sandbox_worktree_resilience.py tests/test_split_brain_sandbox.py -v`
 
-### - [ ] Task 21: Implement Scoped Post-Edit Diagnostics Sweep & Unit Tests
+### - [x] Task 21: Implement Scoped Post-Edit Diagnostics Sweep & Unit Tests
 
 * **Target File:** `yani_engine/core/task_executor.py`, `tests/test_sandbox_worktree_resilience.py`
 * **Location:** Post-patch verification hook before test execution in `task_executor.py`; append `diagnostics` test cases to existing `tests/test_sandbox_worktree_resilience.py`
