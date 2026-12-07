@@ -106,6 +106,31 @@ priority = 800
 
     loaded = hook_bridge.load_safety_policy(tmp_path)
     assert loaded["schema_version"] == "2.0"
+    assert loaded["fail_closed"] is False
     assert loaded["gate_policy"]["gates"]["gitleaks"]["fail_mode"] == "fail_closed"
     assert loaded["mcp_servers"]["codegraph"]["allowed_tools"] == ["codegraph_explore"]
     assert len(loaded["rule"]) == 1
+
+    # C1 fail-closed when tomllib is None
+    orig_tomllib = hook_bridge.tomllib
+    hook_bridge.tomllib = None
+    try:
+        fc = hook_bridge.load_safety_policy(tmp_path)
+        assert fc["fail_closed"] is True
+        assert fc["error"] == "python>=3.11 required"
+    finally:
+        hook_bridge.tomllib = orig_tomllib
+
+
+def test_real_policies_yani_safety_toml_v2_contract():
+    raw = SAFETY_TOML.read_text(encoding="utf-8")
+    for forbidden in ("find_symbol", "query-docs", "protect"):
+        assert forbidden not in raw, f"Forbidden/deprecated name in yani-safety.toml: {forbidden}"
+
+    data = tomllib.loads(raw)
+    assert data["schema_version"] == "2.0"
+    gates = data["gate_policy"]["gates"]
+    assert gates
+    for gate_name, gate_cfg in gates.items():
+        assert "fail_mode" in gate_cfg, f"{gate_name} missing fail_mode"
+        assert "block_on_missing_tool" in gate_cfg, f"{gate_name} missing block_on_missing_tool"

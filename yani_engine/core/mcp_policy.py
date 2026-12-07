@@ -5,12 +5,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tomllib
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
+
+ENGINE_ROOT = Path(__file__).resolve().parent.parent.parent
+_SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _safe_path_segment(value: str) -> str:
+    cleaned = _SAFE_SEGMENT_RE.sub("_", value).strip("._")
+    return cleaned or "unknown"
 
 DEFAULT_SPAN_BUDGETS_MS: dict[str, int] = {
     "warmup": 60000,
@@ -115,6 +124,7 @@ class McpPolicyGuard:
         lockfile_hashes: dict[str, str] | None = None,
         span_budgets_ms: dict[str, int] | None = None,
         evidence_dir: Path | None = None,
+        require_lockfile_pin: bool = True,
     ) -> None:
         self._policies: dict[str, McpServerPolicy] = dict(policies or {})
         self._lockfile_hashes: dict[str, str] = dict(lockfile_hashes or {})
@@ -122,17 +132,21 @@ class McpPolicyGuard:
         if span_budgets_ms:
             self._span_budgets_ms.update(span_budgets_ms)
         self._evidence_dir: Path = evidence_dir or (Path.cwd() / ".yani" / "evidence")
+        self._require_lockfile_pin: bool = require_lockfile_pin
         self._session: dict[str, str] = {}
 
     @classmethod
     def from_repo(cls, repo_root: Path) -> McpPolicyGuard:
-        """Load policies/yani-safety.toml and .mcp.hashes.json from repo_root."""
+        """Load policy & lockfile from repo_root, falling back to bundled ENGINE_ROOT."""
         policies: dict[str, McpServerPolicy] = {}
         span_budgets = dict(DEFAULT_SPAN_BUDGETS_MS)
         lockfile_hashes: dict[str, str] = {}
         lockfile_rel = ".mcp.hashes.json"
 
         toml_path = repo_root / "policies" / "yani-safety.toml"
+        if not toml_path.is_file():
+            toml_path = ENGINE_ROOT / "policies" / "yani-safety.toml"
+
         if toml_path.is_file():
             data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
             sb = data.get("span_budgets", {})
@@ -166,6 +180,8 @@ class McpPolicyGuard:
                     )
 
         lock_path = repo_root / lockfile_rel
+        if not lock_path.is_file():
+            lock_path = ENGINE_ROOT / lockfile_rel
         if lock_path.is_file():
             raw_lock = json.loads(lock_path.read_text(encoding="utf-8"))
             entries = raw_lock.get("hashes", raw_lock) if isinstance(raw_lock, dict) else {}
@@ -200,11 +216,20 @@ class McpPolicyGuard:
         profile: str = "root",
     ) -> list[Any]:
         """Verify lockfile + session hash pins, enforce whitelist, and sort tools."""
+        policy = self._policies.get(server)
+        if policy is None:
+            raise RuntimeSchemaPinError(f"Unconfigured MCP server denied: {server}")
+
         schema_hash = compute_tool_schema_hash(tools, env)
 
         lock_key = f"{profile}:{server}"
         expected = self._lockfile_hashes.get(lock_key) or self._lockfile_hashes.get(server)
-        if expected is not None and schema_hash != expected:
+        if expected is None:
+            if self._require_lockfile_pin and policy.fail_mode == FailMode.FAIL_CLOSED:
+                raise RuntimeSchemaPinError(
+                    f"Missing lockfile hash pin for fail_closed server {lock_key}"
+                )
+        elif schema_hash != expected:
             raise RuntimeSchemaPinError(
                 f"Lockfile hash mismatch for {lock_key}: expected {expected}, got {schema_hash}"
             )
@@ -215,10 +240,6 @@ class McpPolicyGuard:
                 f"Mid-session schema drift for {server}: expected {prev}, got {schema_hash}"
             )
         self._session[server] = schema_hash
-
-        policy = self._policies.get(server)
-        if policy is None:
-            return sorted(tools, key=_tool_name)
 
         blocked = set(policy.blocked_tools)
         allowed = set(policy.allowed_tools)
@@ -265,10 +286,13 @@ class McpPolicyGuard:
     ) -> ToolEnvelope:
         """Bound tool output to max_output_chars, offloading full text to .yani/evidence/."""
         policy = self._policies.get(server)
-        limit = (
-            max_output_chars
-            if max_output_chars is not None
-            else (policy.max_output_chars if policy else 8000)
+        limit = max(
+            int(
+                max_output_chars
+                if max_output_chars is not None
+                else (policy.max_output_chars if policy else 8000)
+            ),
+            0,
         )
         total = len(raw_text)
         if total <= limit:
@@ -283,10 +307,13 @@ class McpPolicyGuard:
                 artifact_ref=None,
             )
 
-        target_dir = evidence_dir or self._evidence_dir
+        target_dir = (evidence_dir or self._evidence_dir).resolve()
         target_dir.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:12]
-        artifact_path = target_dir / f"{server}_{tool}_{digest}.txt"
+        filename = f"{_safe_path_segment(server)}_{_safe_path_segment(tool)}_{digest}.txt"
+        artifact_path = (target_dir / filename).resolve()
+        if not artifact_path.is_relative_to(target_dir):
+            raise ValueError(f"Artifact path escapes evidence directory: {artifact_path}")
         artifact_path.write_text(raw_text, encoding="utf-8")
         artifact_ref = str(artifact_path)
 

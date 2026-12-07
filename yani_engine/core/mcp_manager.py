@@ -123,6 +123,24 @@ class PersistentCircuitBreaker:
             pass
 
 
+def _unavailable_envelope(
+    guard: McpPolicyGuard, server_name: str, tool_name: str, detail: str
+) -> ToolEnvelope:
+    policy = guard.get_policy(server_name)
+    limit = max(policy.max_output_chars if policy else 8000, 0)
+    msg = f"Unavailable ({server_name}.{tool_name}): {detail}"
+    bounded = msg[:limit]
+    return ToolEnvelope(
+        server=server_name,
+        tool=tool_name,
+        status="unavailable",
+        content=bounded,
+        truncated=len(msg) > limit,
+        emitted_chars=len(bounded),
+        total_chars=len(msg),
+    )
+
+
 async def invoke_mcp_tool(
     server_name: str,
     tool_name: str,
@@ -146,15 +164,7 @@ async def invoke_mcp_tool(
         return guard.bound_output(server_name, tool_name, raw_text)
     except Exception as exc:
         if is_fail_open:
-            return ToolEnvelope(
-                server=server_name,
-                tool=tool_name,
-                status="unavailable",
-                content=f"Unavailable ({server_name}.{tool_name}): {exc}",
-                truncated=False,
-                emitted_chars=0,
-                total_chars=0,
-            )
+            return _unavailable_envelope(guard, server_name, tool_name, str(exc))
         cb = circuit_breaker or PersistentCircuitBreaker(server_name)
         cb.record_failure(reason=str(exc))
         raise
@@ -227,11 +237,11 @@ def create_mcp_wrapper(
                         span.set_attribute("mcp.status", "timeout")
                     record_mcp_duration(server_name, tool.name, dur, status="timeout")
                     if is_fail_open:
-                        return ToolEnvelope(
-                            server=server_name,
-                            tool=tool.name,
-                            status="unavailable",
-                            content=f"Unavailable ({server_name}.{tool.name}): timeout after {timeout_s}s",
+                        return _unavailable_envelope(
+                            guard,
+                            server_name,
+                            tool.name,
+                            f"timeout after {timeout_s:.1f}s",
                         ).content
                     PersistentCircuitBreaker(server_name).record_failure(reason=str(exc))
                     return (
@@ -245,11 +255,8 @@ def create_mcp_wrapper(
                         span.set_attribute("mcp.status", "error")
                     record_mcp_duration(server_name, tool.name, dur, status="error")
                     if is_fail_open:
-                        return ToolEnvelope(
-                            server=server_name,
-                            tool=tool.name,
-                            status="unavailable",
-                            content=f"Unavailable ({server_name}.{tool.name}): {exc}",
+                        return _unavailable_envelope(
+                            guard, server_name, tool.name, str(exc)
                         ).content
                     PersistentCircuitBreaker(server_name).record_failure(reason=str(exc))
                     raise
@@ -331,6 +338,36 @@ async def connect_mcp(
             server_name, tool, mcp_sessions, mcp_locks, _config, policy_guard=guard
         )
 
+    def _make_list_changed_handler(
+        server_name: str,
+        cb: PersistentCircuitBreaker,
+        env: dict[str, str],
+    ):
+        async def _on_message(message) -> None:
+            inner = getattr(message, "root", message)
+            if getattr(inner, "method", None) != "notifications/tools/list_changed":
+                return
+            session = mcp_sessions.get(server_name)
+            if session is None:
+                return
+            try:
+                refreshed = await asyncio.wait_for(session.list_tools(), timeout=10.0)
+                refresh_server_tools(server_name, refreshed.tools, guard, env=env)
+            except RuntimeSchemaPinError as exc:
+                print(
+                    f"{server_name} mid-session listChanged schema violation: {exc}",
+                    file=sys.stderr,
+                )
+                cb.record_failure(reason=str(exc))
+                mcp_sessions.pop(server_name, None)
+            except Exception as exc:
+                print(
+                    f"{server_name} listChanged refresh failed: {exc}",
+                    file=sys.stderr,
+                )
+
+        return _on_message
+
     # ------------------------------------------------------------------
     # 1. CodeGraph MCP
     # ------------------------------------------------------------------
@@ -370,7 +407,11 @@ async def connect_mcp(
                 timeout=10.0,
             )
             codegraph_session = await exit_stack.enter_async_context(
-                ClientSession(codegraph_transport, codegraph_stream)
+                ClientSession(
+                    codegraph_transport,
+                    codegraph_stream,
+                    message_handler=_make_list_changed_handler("codegraph", cg_cb, cg_env),
+                )
             )
             await asyncio.wait_for(codegraph_session.initialize(), timeout=10.0)
             cg_tools = await asyncio.wait_for(codegraph_session.list_tools(), timeout=10.0)
@@ -410,7 +451,11 @@ async def connect_mcp(
                 timeout=10.0,
             )
             context7_session = await exit_stack.enter_async_context(
-                ClientSession(context7_transport, context7_stream)
+                ClientSession(
+                    context7_transport,
+                    context7_stream,
+                    message_handler=_make_list_changed_handler("context7", c7_cb, {}),
+                )
             )
             await asyncio.wait_for(context7_session.initialize(), timeout=10.0)
             c7_tools = await asyncio.wait_for(context7_session.list_tools(), timeout=10.0)

@@ -270,10 +270,20 @@ def test_policy_guard_trips_on_lockfile_mismatch_and_list_changed_and_absent_too
     guard_absent = McpPolicyGuard(
         policies=McpPolicyGuard.from_repo(repo_root)._policies,
         lockfile_hashes={},
+        require_lockfile_pin=False,
     )
     incomplete = [t for t in fixtures["codegraph"] if t["name"] != "codegraph_status"]
     with pytest.raises(RuntimeSchemaPinError):
         guard_absent.verify_and_filter_tools("codegraph", incomplete, env=cg_env)
+
+    # 4. Missing lockfile entry on fail_closed server trips RuntimeSchemaPinError by default
+    guard_missing_pin = McpPolicyGuard(
+        policies=McpPolicyGuard.from_repo(repo_root)._policies,
+        lockfile_hashes={},
+        require_lockfile_pin=True,
+    )
+    with pytest.raises(RuntimeSchemaPinError):
+        guard_missing_pin.verify_and_filter_tools("codegraph", fixtures["codegraph"], env=cg_env)
 
 
 def test_policy_guard_hard_blocks_lsp_write_primitives():
@@ -281,7 +291,12 @@ def test_policy_guard_hard_blocks_lsp_write_primitives():
     from yani_engine.core.mcp_policy import McpPolicyGuard
 
     repo_root = Path(__file__).resolve().parent.parent
-    guard = McpPolicyGuard.from_repo(repo_root)
+    base_guard = McpPolicyGuard.from_repo(repo_root)
+    guard = McpPolicyGuard(
+        policies=base_guard._policies,
+        lockfile_hashes=base_guard._lockfile_hashes,
+        require_lockfile_pin=False,
+    )
     fixtures = _load_recorded_fixtures()
 
     lsp_filtered = guard.verify_and_filter_tools("mcp_language_server", fixtures["mcp_language_server"])
@@ -314,6 +329,8 @@ async def test_invoke_mcp_tool_fail_open_vs_fail_closed(tmp_path):
         circuit_breaker=PersistentCircuitBreaker("context7", state_dir=str(tmp_path)),
     )
     assert env.status == "unavailable"
+    assert env.emitted_chars == len(env.content) > 0
+    assert env.total_chars >= env.emitted_chars
 
     # fail_closed (codegraph) trips PersistentCircuitBreaker and raises
     cg_cb = PersistentCircuitBreaker("codegraph", threshold=1, state_dir=str(tmp_path))
@@ -327,5 +344,73 @@ async def test_invoke_mcp_tool_fail_open_vs_fail_closed(tmp_path):
             circuit_breaker=cg_cb,
         )
     assert cg_cb.is_open()
+
+
+def test_compute_tool_schema_hash_is_env_aware_and_order_independent():
+    from yani_engine.core.mcp_policy import compute_tool_schema_hash
+
+    tools_a = [
+        {"name": "b_tool", "description": "B", "inputSchema": {"type": "object"}},
+        {"name": "a_tool", "description": "A", "inputSchema": {"type": "object"}},
+    ]
+    tools_b = list(reversed(tools_a))
+
+    h1 = compute_tool_schema_hash(tools_a, {"Z": "1", "A": "2"})
+    h2 = compute_tool_schema_hash(tools_b, {"A": "2", "Z": "1"})
+    h3 = compute_tool_schema_hash(tools_a, {"A": "2", "Z": "9"})
+
+    assert h1 == h2
+    assert h1 != h3
+
+
+def test_bound_output_envelope_respects_200_char_cap_and_offloads_10mb(tmp_path):
+    from yani_engine.core.mcp_policy import McpPolicyGuard, ToolEnvelope
+
+    guard = McpPolicyGuard.from_repo(tmp_path)
+    payload = "X" * (10 * 1024 * 1024)
+
+    env = guard.bound_output(
+        "codegraph",
+        "codegraph_explore",
+        payload,
+        max_output_chars=200,
+        evidence_dir=tmp_path / ".yani" / "evidence",
+    )
+    assert isinstance(env, ToolEnvelope)
+    assert env.truncated is True
+    assert env.emitted_chars <= 200
+    assert len(env.content) <= 200
+    assert env.total_chars == len(payload)
+    assert env.artifact_ref is not None
+
+
+def test_bound_output_envelope_respects_200_char_cap_with_300_char_artifact_path(tmp_path):
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    guard = McpPolicyGuard.from_repo(tmp_path)
+    deep_dir = tmp_path / ("a" * 150) / ("b" * 160)
+    payload = "HEAD_" + ("M" * 5000) + "_TAIL"
+
+    env = guard.bound_output(
+        "codegraph",
+        "codegraph/explore",
+        payload,
+        max_output_chars=200,
+        evidence_dir=deep_dir,
+    )
+    assert env.truncated is True
+    assert env.emitted_chars <= 200
+    assert len(env.content) <= 200
+    assert env.artifact_ref is not None
+    assert "/" not in env.artifact_ref.split("/")[-1]
+    assert ".." not in env.artifact_ref.split("/")[-1]
+
+
+def test_from_repo_external_workspace_falls_back_to_bundled_policy(tmp_path):
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    guard = McpPolicyGuard.from_repo(tmp_path)
+    assert guard.get_policy("codegraph") is not None
+    guard.authorize_call("codegraph", "codegraph_explore", {})
 
 

@@ -154,7 +154,7 @@ def _resolve_enforcement(cwd: Path) -> str:
 
 
 def load_safety_policy(repo_root: Path) -> dict[str, Any]:
-    """Load policies/yani-safety.toml (v1 or v2) with guarded tomllib."""
+    """Load policies/yani-safety.toml (v1 or v2) with guarded tomllib (fail-closed)."""
     policy_path = repo_root / "policies" / "yani-safety.toml"
     if not policy_path.is_file():
         return {}
@@ -163,10 +163,22 @@ def load_safety_policy(repo_root: Path) -> dict[str, Any]:
             f"[hook_bridge] tomllib unavailable (Python <3.11); cannot parse {policy_path}",
             file=sys.stderr,
         )
-        return {}
+        return {
+            "schema_version": "0.0",
+            "fail_closed": True,
+            "error": "python>=3.11 required",
+            "gate_policy": {},
+            "mcp_servers": {},
+            "mcp_security": {},
+            "span_budgets": {},
+            "plane_t": {},
+            "blast_radius": {},
+            "rule": [],
+        }
     data = tomllib.loads(policy_path.read_text(encoding="utf-8"))
     return {
         "schema_version": str(data.get("schema_version", "1.0")),
+        "fail_closed": False,
         "gate_policy": dict(data.get("gate_policy", {})),
         "mcp_servers": dict(data.get("mcp_servers", {})),
         "mcp_security": dict(data.get("mcp_security", {})),
