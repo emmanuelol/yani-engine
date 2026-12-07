@@ -204,7 +204,9 @@ def _journal_record(
             or os.environ.get("YANI_SESSION_ID", "").strip()
             or f"S-hook-{cwd.name or 'ws'}"
         )
-        journal.append_event(cwd, sid, event, data, critical=critical)
+        journal.append_event(cwd, sid, event, data, critical=critical, nonblocking=True)
+    except BlockingIOError:
+        print("[hook_bridge:journal] lock contended; skipping best-effort write", file=sys.stderr)
     except Exception as exc:
         print(f"[hook_bridge:journal] best-effort write failed: {exc}", file=sys.stderr)
 

@@ -703,3 +703,43 @@ def test_hook_bridge_handles_non_ascii_paths_without_quotepath(tmp_path):
 
     r_turn = _run_hook("claude", "post_turn", {"cwd": str(tmp_path)})
     assert r_turn.returncode == 0, r_turn.stderr
+
+
+def test_hook_bridge_contended_lock_returns_promptly_without_blocking(tmp_path):
+    import time
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".yani" / "journal").mkdir(parents=True)
+    ready_file = tmp_path / ".yani" / "lock_held"
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, sys, time\n"
+                f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+                "import journal\n"
+                f"with journal.journal_lock({str(tmp_path)!r}):\n"
+                f"    pathlib.Path({str(ready_file)!r}).write_text('1')\n"
+                "    time.sleep(2.5)\n"
+            ),
+        ]
+    )
+    try:
+        deadline = time.time() + 2.0
+        while not ready_file.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        assert ready_file.exists(), "Child lock holder did not start in time"
+
+        res = subprocess.run(
+            [sys.executable, str(HOOK_BRIDGE), "--host", "claude", "--event", "pre_edit"],
+            input=json.dumps({"cwd": str(tmp_path), "tool_name": "Write", "tool_input": {"file_path": "src/evil.py"}}),
+            text=True,
+            capture_output=True,
+            timeout=1.0,
+        )
+        assert res.returncode == 2
+        assert "plan.json missing" in res.stderr
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
