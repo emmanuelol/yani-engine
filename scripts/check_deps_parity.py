@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
+import hashlib
 import json
 import re
 import sys
@@ -74,25 +76,40 @@ def scan_direct_imports(pkg_dir: Path) -> set[str]:
 
 
 def main() -> int:
-    runtime_set, test_set = parse_pyproject(ROOT / "pyproject.toml")
-    req_set = parse_requirements(ROOT / "requirements.txt")
+    parser = argparse.ArgumentParser(description="Verify dependency and three-way journal parity")
+    parser.add_argument("--root", type=Path, default=ROOT, help="Repository root override")
+    args = parser.parse_args()
+    root = args.root.resolve()
+
+    runtime_set, test_set = parse_pyproject(root / "pyproject.toml")
+    req_set = parse_requirements(root / "requirements.txt")
     expected_req = runtime_set | test_set
 
     only_in_req = sorted(req_set - expected_req)
     missing_in_req = sorted(expected_req - req_set)
 
-    direct_imports = scan_direct_imports(ROOT / "yani_engine")
+    pkg_dir = root / "yani_engine"
+    direct_imports = scan_direct_imports(pkg_dir) if pkg_dir.is_dir() else set()
     missing_from_pyproject = sorted(direct_imports - runtime_set)
 
-    core_path = ROOT / "yani_engine" / "core" / "_journal_core.py"
-    lite_path = ROOT / "skills" / "yani-skill" / "scripts" / "journal.py"
-    journal_core_parity = (
-        core_path.is_file()
-        and lite_path.is_file()
-        and core_path.read_bytes() == lite_path.read_bytes()
+    core_path = root / "yani_engine" / "core" / "_journal_core.py"
+    lite_path = root / "skills" / "yani-skill" / "scripts" / "journal.py"
+    claude_path = root / "claude-plugin" / "skills" / "yani-skill" / "scripts" / "journal.py"
+    three_paths = [core_path, lite_path, claude_path]
+    hashes = [
+        hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+        for p in three_paths
+    ]
+    journal_core_parity = hashes[0] is not None and hashes[0] == hashes[1]
+    journal_three_way_sha256_parity = (
+        all(h is not None for h in hashes) and len(set(hashes)) == 1
     )
 
-    ok = not (only_in_req or missing_in_req or missing_from_pyproject) and journal_core_parity
+    ok = (
+        not (only_in_req or missing_in_req or missing_from_pyproject)
+        and journal_core_parity
+        and journal_three_way_sha256_parity
+    )
     result = {
         "ok": ok,
         "runtime_count": len(runtime_set),
@@ -101,6 +118,8 @@ def main() -> int:
         "missing_in_requirements": missing_in_req,
         "missing_from_pyproject": missing_from_pyproject,
         "journal_core_parity": journal_core_parity,
+        "journal_three_way_sha256_parity": journal_three_way_sha256_parity,
+        "journal_sha256": hashes[0] if journal_three_way_sha256_parity else None,
     }
     print(json.dumps(result))
     return 0 if ok else 1

@@ -55,6 +55,7 @@ jobs:
           python scripts/check_deps_parity.py
           python scripts/lint_frontmatter.py
           python scripts/build_claude_bundle.py --check
+          pytest tests/test_adr_contracts.py tests/test_parity_gate.py -k parity -v
 
       - name: Validate Multi-Host Manifests (Gemini & Dual Claude Strict)
         run: |
