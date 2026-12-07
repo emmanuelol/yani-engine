@@ -2,7 +2,7 @@
 
 **The Production-Grade Safety Harness for Autonomous AI Coding Agents.**
 
-[![Tests](https://img.shields.io/badge/tests-196%20passed-success.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-203%20passed-success.svg)](tests/)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)](pyproject.toml)
 [![Sandbox](https://img.shields.io/badge/sandbox-Zero--Trust%20Docker-orange.svg)](Dockerfile)
 [![Observability](https://img.shields.io/badge/telemetry-OpenTelemetry%20%7C%20OTLP-purple.svg)](yani_engine/core/telemetry.py)
@@ -222,7 +222,7 @@ sequenceDiagram
 * **/yani-engine iterate**: Refines existing plans based on new user requirements.
 * **/yani-engine audit**: Autonomous QA Harness loop testing completed tasks and generating fix tasks.
 * **/yani-engine generate-demo**: Deterministic VHS + Docker demo generation for documentation.
-* **/yani-engine resume**: Recovers interrupted or paused sessions from disk checkpoints and reconciles `.yani/journal/` with `memory.md` and live `git` drift.
+* **/yani-engine resume**: Recovers interrupted or paused sessions from disk checkpoints and reconciles `.yani/journal/` with `memory.md` and live `git` drift (fail-closed on `git_drift` unless confirmed interactively or overridden with `--force`).
 * **/yani-engine pause**: Pauses the active engine session (`yani pause --next-scope "..."`) and writes a durable handoff to `.yani/journal/`.
 * **/yani-engine rollback**: Restores working tree from `.yani/rollbacks/` checkpoints.
 * **/yani-engine report**: Summarizes CodeGraph impact, token usage, and completed waves.
@@ -234,7 +234,7 @@ sequenceDiagram
 
 ## 🧪 Verification & Test Suite
 
-Run the full automated test suite (196 unit, integration, and chaos tests):
+Run the full automated test suite (203 unit, integration, and chaos tests):
 
 ```bash
 pytest tests/ -q

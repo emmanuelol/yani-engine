@@ -89,7 +89,8 @@ jobs:
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test python3 /workspace/scripts/build_claude_bundle.py --check
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test claude plugin validate /workspace --strict
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test claude plugin validate /workspace/claude-plugin --strict
-          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_journal_resilience.py tests/test_hook_bridge.py -v
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_adr_contracts.py tests/test_parity_gate.py -k parity -v
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_journal_stdlib.py tests/test_journal_resilience.py tests/test_lite_session_helpers.py tests/test_hook_bridge.py -v
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest -v
 
   release:

@@ -44,22 +44,23 @@ Both the autonomous engine (`yani_engine/core/journal.py`, thin async facade) an
 - **`memory.md` remains the Single Source of Truth (SSOT)** for the Task Registry in the autonomous engine (`ADR-001`).
 - `.yani/journal/` is an auditable execution trace and cross-host handoff layer; it does not replace `memory.md`.
 - On `resume`, both `resume_handler.py` (engine) and `resume_session.py` (lite) reconcile journal state against `memory.md` (if present) and live Git state (`git rev-parse HEAD`, current branch, `git status --porcelain`), surfacing explicit `git_drift` and `dirty_files` vs `tasks[*].files_touched`.
+- **Fail-Closed `git_drift` Gate**: When branch or `HEAD` drift is detected, `resume_session.py` returns `"action": "hold"`, `"requires_confirmation": true`, and exits `2` unless `--force` is passed after human confirmation; `resume_handler.py` aborts headless resumes (`return None`) unless `--force` is passed and prompts for confirmation in verbose mode.
 
 ### 5. Liveness Detection (`active` vs `interrupted`)
 A session is NEVER marked `interrupted` solely because `last_ts` is old (which breaks paused or long-running concurrent sessions):
 - Sessions with `status` in `{"completed", "paused", "interrupted"}` retain their explicit state.
-- For `status == "active"`, `detect_session_status(entry)` compares `entry["hostname"]` with `socket.gethostname()`. If local and `pid > 0`, it probes `os.kill(pid, 0)`: if the process is dead (`ProcessLookupError`), the session is classified as `interrupted`.
+- For `status == "active"`, `detect_session_status(entry)` compares `entry["hostname"]` with `socket.gethostname()`. If local and `pid > 0`, it probes `os.kill(pid, 0)` on POSIX (or `OpenProcess` on Windows): if the process is dead, the session is classified as `interrupted`. For cross-host or missing-PID entries, `last_ts` older than `journal_heartbeat_seconds` (default `300`) classifies the session as `interrupted`.
 
 ### 6. Security & Secret Redaction
 - **Pre-Disk Redaction**: All event `data` and `blobs/` payloads pass through recursive `redact_secrets()` before serialization, scrubbing `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `AIza...`, `sk-ant-...`, `Bearer ...`, `*_API_KEY=...`, `*_SECRET=...`, and URL `user:pass@` credentials.
 - **Strict Permissions**: `.yani/journal/` and subdirectories are created with `0o700`; journal files, locks, indexes, `.yani/journal/plan.json`, and blobs are created/chmodded to `0o600`. The workspace `plan.json` written by `save_plan.py` uses `0o644` so repository tools and non-privileged readers can inspect it.
 
-### 7. Retention & Blob Cap
-- Closed/stale sessions older than `journal_retention_days` (default `30`) are rotated to `.yani/journal/archive/`.
-- Total size of `.yani/journal/blobs/` is bounded by an LRU cap (`journal_max_blob_mb`, default `50 MB`), evicting oldest-accessed blobs first.
+### 7. Retention & Reference-Aware Blob Cap
+- Only `completed` sessions older than `journal_retention_days` (default `30`) are rotated to `.yani/journal/archive/` (`interrupted`, `paused`, and `active` sessions are never archived by retention).
+- Total size of `.yani/journal/blobs/` is bounded by an LRU cap (`journal_max_blob_mb`, default `50 MB`), protecting all blobs referenced by unarchived `.jsonl` logs (`_referenced_blobs`) and evicting oldest unreferenced blobs first.
 
-### 8. Best-Effort Observability in Hooks
-Hook journaling is strictly **best-effort**: any `OSError`, `ENOSPC`, or serialization error is logged to `stderr` and MUST NEVER alter fail-closed `allow`/`deny` decisions in `hook_bridge.py` (`ADR-002`) or crash the autonomous engine.
+### 8. Best-Effort Non-Blocking Observability in Hooks
+Hook journaling is strictly **best-effort** and **non-blocking** (`journal_lock(..., nonblocking=True)` via `LOCK_NB`/`LK_NBLCK`): any lock contention (`BlockingIOError`), `OSError`, `ENOSPC`, or serialization error is logged to `stderr` and MUST NEVER stall or alter fail-closed `allow`/`deny` decisions in `hook_bridge.py` (`ADR-002`) or crash the autonomous engine.
 
 ## Consequences
 - Both engine (`yani pause` / `yani resume` / `SIGTERM`) and lite (`save_plan.py` / `resume_session.py` / `hook_bridge.py`) share a single durable protocol across `agy`, Gemini CLI, and Claude Code.

@@ -36,10 +36,12 @@ def test_yani_skill_and_readme_document_durable_journal():
     assert "save_plan.py" in skill_text
     assert "resume_session.py" in skill_text
     assert "--pause" in skill_text
+    assert "--force" in skill_text and "git_drift" in skill_text
 
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "yani pause" in readme_text
     assert "yani resume" in readme_text
+    assert "--force" in readme_text
     assert ".yani/journal/" in readme_text
     assert "No `ANTHROPIC_API_KEY` is required" in readme_text
 
