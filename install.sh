@@ -10,6 +10,7 @@ DO_GEMINI_EXT=false
 DO_GEMINI_SKILLS=false
 DO_CLAUDE_PLUGIN=false
 DO_DOCKER_TEST=false
+DRY_RUN=false
 
 usage() {
     cat <<'EOF'
@@ -23,6 +24,7 @@ Options:
   --gemini-skill-only   Install portable skills into ~/.gemini/skills/ without global hooks/MCPs
   --claude-plugin       Build & validate Ruta B Claude Code bundle (claude-plugin/) and install
   --docker-test         Build yani-engine:test (Dockerfile.test) and run full validation suite
+  --dry-run             Print actions without modifying filesystem or building images
   -h, --help            Show this help message
 EOF
 }
@@ -37,6 +39,7 @@ else
             --gemini-skill-only) DO_GEMINI_SKILLS=true ;;
             --claude-plugin) DO_CLAUDE_PLUGIN=true ;;
             --docker-test) DO_DOCKER_TEST=true ;;
+            --dry-run) DRY_RUN=true ;;
             -h|--help) usage; exit 0 ;;
             *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
         esac
@@ -101,6 +104,10 @@ install_gemini_extension() {
 install_gemini_skills_only() {
     echo "🧩 Installing portable yani-engine skills into ~/.gemini/skills/..."
     local TARGET_DIR="$HOME/.gemini/skills"
+    if [ "$DRY_RUN" = true ]; then
+        echo "[dry-run] Would install skills from $REPO_DIR/skills/ into $TARGET_DIR"
+        return 0
+    fi
     mkdir -p "$TARGET_DIR"
     for skill_dir in "$REPO_DIR"/skills/*/; do
         local name

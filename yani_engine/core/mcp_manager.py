@@ -37,6 +37,13 @@ from typing import TYPE_CHECKING
 from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client, StdioServerParameters
 
+from yani_engine.core.mcp_policy import (
+    FailMode,
+    McpPolicyGuard,
+    RuntimeSchemaPinError,
+    ToolEnvelope,
+)
+
 if TYPE_CHECKING:
     from asyncio import AbstractEventLoop
     from contextlib import AsyncExitStack
@@ -116,33 +123,84 @@ class PersistentCircuitBreaker:
             pass
 
 
-def create_mcp_wrapper(server_name: str, tool, mcp_sessions: dict, mcp_locks: dict, config):
+async def invoke_mcp_tool(
+    server_name: str,
+    tool_name: str,
+    arguments: dict,
+    session,
+    guard: McpPolicyGuard,
+    circuit_breaker: PersistentCircuitBreaker | None = None,
+) -> ToolEnvelope:
+    """Authorize, execute with span-budget timeout, and bound output into a ToolEnvelope."""
+    guard.authorize_call(server_name, tool_name, arguments)
+    timeout_s = guard.timeout_ms_for(server_name) / 1000.0
+    policy = guard.get_policy(server_name)
+    is_fail_open = policy is not None and policy.fail_mode == FailMode.FAIL_OPEN
+
+    try:
+        result = await asyncio.wait_for(
+            session.call_tool(tool_name, arguments=arguments),
+            timeout=timeout_s,
+        )
+        raw_text = "\n".join([x.text for x in result.content if hasattr(x, "text")])
+        return guard.bound_output(server_name, tool_name, raw_text)
+    except Exception as exc:
+        if is_fail_open:
+            return ToolEnvelope(
+                server=server_name,
+                tool=tool_name,
+                status="unavailable",
+                content=f"Unavailable ({server_name}.{tool_name}): {exc}",
+                truncated=False,
+                emitted_chars=0,
+                total_chars=0,
+            )
+        cb = circuit_breaker or PersistentCircuitBreaker(server_name)
+        cb.record_failure(reason=str(exc))
+        raise
+
+
+def refresh_server_tools(
+    server_name: str,
+    tools: list,
+    guard: McpPolicyGuard,
+    *,
+    env: dict[str, str] | None = None,
+) -> list:
+    """Re-verify server tool surface on tools/list (listChanged) notifications."""
+    return guard.verify_and_filter_tools(server_name, tools, env=env)
+
+
+def create_mcp_wrapper(
+    server_name: str,
+    tool,
+    mcp_sessions: dict,
+    mcp_locks: dict,
+    config,
+    policy_guard: McpPolicyGuard | None = None,
+):
     """
     Build a type-annotated async wrapper around an MCP tool.
 
     The wrapper is callable as a plain Python async function that the
-    LLM SDK sees as a first-class tool. It enforces a 45-second RPC
-    timeout and uses a per-server semaphore to prevent thundering-herd
-    against the MCP subprocess.
-
-    Args:
-        server_name: MCP server key (e.g., "codegraph", "context7").
-        tool:        The raw MCP tool descriptor (has .name, .inputSchema,
-                     .description).
-        mcp_sessions: Shared session dict owned by the orchestrator.
-        mcp_locks:   Shared semaphore dict owned by the orchestrator.
-        config:      AppConfig instance for max_parallel_tasks.
-
-    Returns:
-        An async callable with injected __name__, __signature__,
-        __annotations__, and __doc__.
+    LLM SDK sees as a first-class tool. It enforces SpanBudgetClass
+    RPC timeouts, McpPolicyGuard authorization + output bounding, and
+    uses a per-server semaphore to prevent thundering-herd against the
+    MCP subprocess.
     """
+    guard = policy_guard or McpPolicyGuard.from_repo(Path.cwd())
+
     async def mcp_wrapper(**kwargs):
+        guard.authorize_call(server_name, tool.name, kwargs)
         sem = mcp_locks.setdefault(
             server_name,
             asyncio.Semaphore(getattr(config, "max_parallel_tasks", 3) or 3),
         )
         from yani_engine.core.telemetry import record_mcp_duration, trace_span
+
+        timeout_s = guard.timeout_ms_for(server_name) / 1000.0
+        policy = guard.get_policy(server_name)
+        is_fail_open = policy is not None and policy.fail_mode == FailMode.FAIL_OPEN
 
         async with sem:
             session = mcp_sessions[server_name]
@@ -153,30 +211,47 @@ def create_mcp_wrapper(server_name: str, tool, mcp_sessions: dict, mcp_locks: di
                 t0 = time.time()
                 try:
                     result = await asyncio.wait_for(
-                        session.call_tool(tool.name, arguments=kwargs), timeout=45.0
+                        session.call_tool(tool.name, arguments=kwargs), timeout=timeout_s
                     )
                     dur = time.time() - t0
                     if span.is_recording():
                         span.set_attribute("mcp.duration_seconds", dur)
                         span.set_attribute("mcp.status", "success")
                     record_mcp_duration(server_name, tool.name, dur, status="success")
-                    return "\n".join([x.text for x in result.content if hasattr(x, "text")])
-                except asyncio.TimeoutError:
+                    raw_text = "\n".join([x.text for x in result.content if hasattr(x, "text")])
+                    return guard.bound_output(server_name, tool.name, raw_text).content
+                except asyncio.TimeoutError as exc:
                     dur = time.time() - t0
                     if span.is_recording():
                         span.set_attribute("mcp.duration_seconds", dur)
                         span.set_attribute("mcp.status", "timeout")
                     record_mcp_duration(server_name, tool.name, dur, status="timeout")
+                    if is_fail_open:
+                        return ToolEnvelope(
+                            server=server_name,
+                            tool=tool.name,
+                            status="unavailable",
+                            content=f"Unavailable ({server_name}.{tool.name}): timeout after {timeout_s}s",
+                        ).content
+                    PersistentCircuitBreaker(server_name).record_failure(reason=str(exc))
                     return (
-                        f"Error: Tool '{tool.name}' timed out after 45 seconds. "
+                        f"Error: Tool '{tool.name}' timed out after {timeout_s:.1f} seconds. "
                         "The query was too broad or the server hung. Narrow your target symbol."
                     )
-                except Exception as e:
+                except Exception as exc:
                     dur = time.time() - t0
                     if span.is_recording():
                         span.set_attribute("mcp.duration_seconds", dur)
                         span.set_attribute("mcp.status", "error")
                     record_mcp_duration(server_name, tool.name, dur, status="error")
+                    if is_fail_open:
+                        return ToolEnvelope(
+                            server=server_name,
+                            tool=tool.name,
+                            status="unavailable",
+                            content=f"Unavailable ({server_name}.{tool.name}): {exc}",
+                        ).content
+                    PersistentCircuitBreaker(server_name).record_failure(reason=str(exc))
                     raise
 
     # 1. Strip slashes and hyphens for Gemini compatibility
@@ -231,25 +306,20 @@ def create_mcp_wrapper(server_name: str, tool, mcp_sessions: dict, mcp_locks: di
 
 async def connect_mcp(
     orchestrator: "LLMOrchestrator",
+    policy_guard: McpPolicyGuard | None = None,
 ) -> None:
     """
     Initialise all MCP server connections and register wrappers on
     orchestrator.gemini_tools and orchestrator.mcp_sessions.
-
-    Each server is independently circuit-breaker protected and timeout-bounded:
-    - Subprocess initialization: timeout=15.0s
-    - stdio transport and session initialization: timeout=10.0s
-    - list_tools RPC: timeout=10.0s
-
-    Failures trip the PersistentCircuitBreaker to prevent repeated stalls
-    across ephemeral CLI runs.
-
-    Args:
-        orchestrator: The active LLMOrchestrator. Its exit_stack,
-                      gemini_tools, mcp_sessions, and mcp_locks are
-                      mutated in place.
     """
     from yani_engine.core.config import config as _config
+
+    guard = (
+        policy_guard
+        or getattr(orchestrator, "mcp_policy_guard", None)
+        or McpPolicyGuard.from_repo(Path.cwd())
+    )
+    orchestrator.mcp_policy_guard = guard
 
     exit_stack = orchestrator.exit_stack
     gemini_tools = orchestrator.gemini_tools
@@ -257,11 +327,18 @@ async def connect_mcp(
     mcp_locks = orchestrator.mcp_locks
 
     def _make_wrapper(server_name, tool):
-        return create_mcp_wrapper(server_name, tool, mcp_sessions, mcp_locks, _config)
+        return create_mcp_wrapper(
+            server_name, tool, mcp_sessions, mcp_locks, _config, policy_guard=guard
+        )
 
     # ------------------------------------------------------------------
     # 1. CodeGraph MCP
     # ------------------------------------------------------------------
+    cg_env = {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1",
+    }
     cg_cb = PersistentCircuitBreaker("codegraph")
     if not cg_cb.is_open():
         try:
@@ -277,7 +354,16 @@ async def connect_mcp(
 
             codegraph_params = StdioServerParameters(
                 command="npx",
-                args=["--yes", "--quiet", "--package=@colbymchenry/codegraph", "codegraph", "serve", "--mcp"],
+                args=[
+                    "--yes",
+                    "--quiet",
+                    "--package=@colbymchenry/codegraph",
+                    "codegraph",
+                    "serve",
+                    "--mcp",
+                    "--no-telemetry",
+                ],
+                env={**os.environ, **cg_env},
             )
             codegraph_transport, codegraph_stream = await asyncio.wait_for(
                 exit_stack.enter_async_context(stdio_client(codegraph_params)),
@@ -288,11 +374,15 @@ async def connect_mcp(
             )
             await asyncio.wait_for(codegraph_session.initialize(), timeout=10.0)
             cg_tools = await asyncio.wait_for(codegraph_session.list_tools(), timeout=10.0)
+            verified_cg = guard.verify_and_filter_tools("codegraph", cg_tools.tools, env=cg_env)
 
-            for tool in cg_tools.tools:
+            for tool in verified_cg:
                 gemini_tools.append(_make_wrapper("codegraph", tool))
             mcp_sessions["codegraph"] = codegraph_session
             cg_cb.record_success()
+        except RuntimeSchemaPinError as e:
+            print(f"CodeGraph MCP schema pin violation: {e}", file=sys.stderr)
+            cg_cb.record_failure(reason=str(e))
         except subprocess.TimeoutExpired:
             print("CodeGraph init timed out (npx stalled).", file=sys.stderr)
             cg_cb.record_failure()
@@ -324,11 +414,15 @@ async def connect_mcp(
             )
             await asyncio.wait_for(context7_session.initialize(), timeout=10.0)
             c7_tools = await asyncio.wait_for(context7_session.list_tools(), timeout=10.0)
+            verified_c7 = guard.verify_and_filter_tools("context7", c7_tools.tools, env={})
 
-            for tool in c7_tools.tools:
+            for tool in verified_c7:
                 gemini_tools.append(_make_wrapper("context7", tool))
             mcp_sessions["context7"] = context7_session
             c7_cb.record_success()
+        except RuntimeSchemaPinError as e:
+            print(f"Context7 MCP schema pin violation: {e}", file=sys.stderr)
+            c7_cb.record_failure(reason=str(e))
         except asyncio.TimeoutError:
             print("Context7 RPC handshake timed out.", file=sys.stderr)
             c7_cb.record_failure()

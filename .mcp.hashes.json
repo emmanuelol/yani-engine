@@ -1,0 +1,60 @@
+{
+  "hashes": {
+    "claude-plugin:codegraph": {
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      },
+      "profile": "claude-plugin",
+      "server": "codegraph",
+      "sha256": "288e21848cf2aa0f57312418473afbd45f4d34be40947c63f8cda4fcb0dbe700",
+      "tool_count": 6
+    },
+    "claude-plugin:context7": {
+      "env": {},
+      "profile": "claude-plugin",
+      "server": "context7",
+      "sha256": "ebe9c43df98bf86af56fe409aee441a1644fcdf9eb0c43cbd25cac411f0610dd",
+      "tool_count": 2
+    },
+    "gemini-extension:codegraph": {
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      },
+      "profile": "gemini-extension",
+      "server": "codegraph",
+      "sha256": "288e21848cf2aa0f57312418473afbd45f4d34be40947c63f8cda4fcb0dbe700",
+      "tool_count": 6
+    },
+    "gemini-extension:context7": {
+      "env": {},
+      "profile": "gemini-extension",
+      "server": "context7",
+      "sha256": "ebe9c43df98bf86af56fe409aee441a1644fcdf9eb0c43cbd25cac411f0610dd",
+      "tool_count": 2
+    },
+    "root:codegraph": {
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      },
+      "profile": "root",
+      "server": "codegraph",
+      "sha256": "288e21848cf2aa0f57312418473afbd45f4d34be40947c63f8cda4fcb0dbe700",
+      "tool_count": 6
+    },
+    "root:context7": {
+      "env": {},
+      "profile": "root",
+      "server": "context7",
+      "sha256": "ebe9c43df98bf86af56fe409aee441a1644fcdf9eb0c43cbd25cac411f0610dd",
+      "tool_count": 2
+    }
+  },
+  "mode": "fixtures",
+  "schema_version": 1
+}

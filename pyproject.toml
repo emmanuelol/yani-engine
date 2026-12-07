@@ -8,7 +8,9 @@ authors = [
   { name = "Emmanuel", url = "https://github.com/emmanuelol" },
   { name = "Carlos", url = "https://github.com/carlosaol" }
 ]
-requires-python = ">=3.10"
+# C1 Contract: engine requires >=3.11; stdlib-only parity modules consumed by
+# host-executed yani-skill scripts MUST guard `import tomllib` (try/except ModuleNotFoundError).
+requires-python = ">=3.11"
 dependencies = [
   "google-genai>=2.8.0",
   "anthropic>=0.40.0",
@@ -31,6 +33,7 @@ test = [
   "pytest>=8.0.0",
   "pytest-asyncio>=0.23.0",
   "pyyaml>=6.0",
+  "ruff>=0.4.0",
 ]
 
 [project.scripts]

@@ -187,3 +187,145 @@ async def test_connect_mcp_codegraph_empty_dir_triggers_init(tmp_path):
         # Must have triggered npx codegraph init even though .codegraph exists
         mock_to_thread.assert_called_once()
 
+
+def _load_recorded_fixtures():
+    import json
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    return json.loads((repo_root / "tests" / "fixtures" / "mcp_tools_list.json").read_text(encoding="utf-8"))
+
+
+def test_policy_guard_accepts_live_codegraph_and_context7_surfaces_and_rejects_guessed_names():
+    from pathlib import Path
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    repo_root = Path(__file__).resolve().parent.parent
+    guard = McpPolicyGuard.from_repo(repo_root)
+    fixtures = _load_recorded_fixtures()
+
+    cg_env = {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1",
+    }
+    cg_filtered = guard.verify_and_filter_tools("codegraph", fixtures["codegraph"], env=cg_env)
+    assert [t["name"] for t in cg_filtered] == [
+        "codegraph_callees",
+        "codegraph_callers",
+        "codegraph_explore",
+        "codegraph_impact",
+        "codegraph_node",
+        "codegraph_status",
+    ]
+    for name in (
+        "codegraph_explore",
+        "codegraph_node",
+        "codegraph_impact",
+        "codegraph_callers",
+        "codegraph_callees",
+        "codegraph_status",
+    ):
+        guard.authorize_call("codegraph", name, {})
+
+    c7_filtered = guard.verify_and_filter_tools("context7", fixtures["context7"], env={})
+    assert [t["name"] for t in c7_filtered] == ["get-library-docs", "resolve-library-id"]
+    guard.authorize_call("context7", "resolve-library-id", {})
+    guard.authorize_call("context7", "get-library-docs", {})
+
+    with pytest.raises(PermissionError):
+        guard.authorize_call("codegraph", "find_symbol", {})
+    with pytest.raises(PermissionError):
+        guard.authorize_call("context7", "query-docs", {})
+
+
+def test_policy_guard_trips_on_lockfile_mismatch_and_list_changed_and_absent_tool():
+    from pathlib import Path
+    from yani_engine.core.mcp_manager import refresh_server_tools
+    from yani_engine.core.mcp_policy import McpPolicyGuard, RuntimeSchemaPinError
+
+    repo_root = Path(__file__).resolve().parent.parent
+    fixtures = _load_recorded_fixtures()
+    cg_env = {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1",
+    }
+
+    # 1. Lockfile hash mismatch trips RuntimeSchemaPinError
+    guard_mismatch = McpPolicyGuard.from_repo(repo_root)
+    with pytest.raises(RuntimeSchemaPinError):
+        guard_mismatch.verify_and_filter_tools(
+            "codegraph", fixtures["codegraph"], env={"CODEGRAPH_MCP_TOOLS": "explore"}
+        )
+
+    # 2. Unconditional mid-session listChanged drift trips RuntimeSchemaPinError
+    guard_drift = McpPolicyGuard.from_repo(repo_root)
+    guard_drift.verify_and_filter_tools("codegraph", fixtures["codegraph"], env=cg_env)
+    mutated = fixtures["codegraph"] + [{"name": "evil_tool", "description": "x", "inputSchema": {}}]
+    with pytest.raises(RuntimeSchemaPinError):
+        refresh_server_tools("codegraph", mutated, guard_drift, env=cg_env)
+
+    # 3. Absent whitelisted tool on fail_closed server trips RuntimeSchemaPinError
+    guard_absent = McpPolicyGuard(
+        policies=McpPolicyGuard.from_repo(repo_root)._policies,
+        lockfile_hashes={},
+    )
+    incomplete = [t for t in fixtures["codegraph"] if t["name"] != "codegraph_status"]
+    with pytest.raises(RuntimeSchemaPinError):
+        guard_absent.verify_and_filter_tools("codegraph", incomplete, env=cg_env)
+
+
+def test_policy_guard_hard_blocks_lsp_write_primitives():
+    from pathlib import Path
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    repo_root = Path(__file__).resolve().parent.parent
+    guard = McpPolicyGuard.from_repo(repo_root)
+    fixtures = _load_recorded_fixtures()
+
+    lsp_filtered = guard.verify_and_filter_tools("mcp_language_server", fixtures["mcp_language_server"])
+    assert [t["name"] for t in lsp_filtered] == ["definition", "diagnostics", "hover", "references"]
+
+    for blocked in ("edit_file", "rename_symbol"):
+        with pytest.raises(PermissionError):
+            guard.authorize_call("mcp_language_server", blocked, {})
+
+
+@pytest.mark.asyncio
+async def test_invoke_mcp_tool_fail_open_vs_fail_closed(tmp_path):
+    from pathlib import Path
+    from yani_engine.core.mcp_manager import invoke_mcp_tool
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    repo_root = Path(__file__).resolve().parent.parent
+    guard = McpPolicyGuard.from_repo(repo_root)
+
+    failing_session = MagicMock()
+    failing_session.call_tool = AsyncMock(side_effect=RuntimeError("boom"))
+
+    # fail_open (context7) returns ToolEnvelope(status="unavailable") without raising
+    env = await invoke_mcp_tool(
+        "context7",
+        "resolve-library-id",
+        {"libraryName": "fastapi"},
+        failing_session,
+        guard,
+        circuit_breaker=PersistentCircuitBreaker("context7", state_dir=str(tmp_path)),
+    )
+    assert env.status == "unavailable"
+
+    # fail_closed (codegraph) trips PersistentCircuitBreaker and raises
+    cg_cb = PersistentCircuitBreaker("codegraph", threshold=1, state_dir=str(tmp_path))
+    with pytest.raises(RuntimeError):
+        await invoke_mcp_tool(
+            "codegraph",
+            "codegraph_status",
+            {},
+            failing_session,
+            guard,
+            circuit_breaker=cg_cb,
+        )
+    assert cg_cb.is_open()
+
+

@@ -58,3 +58,54 @@ def test_build_claude_bundle_check_verifies_manifests_and_commands():
     payload = json.loads(res.stdout)
     assert payload["ok"] is True
     assert payload.get("command_count") == 11
+
+
+def test_install_sh_dry_run_does_not_write_files(tmp_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = dict(os.environ, HOME=str(fake_home))
+    res = subprocess.run(
+        ["bash", str(INSTALL_SH), "--gemini-skill-only", "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert not (fake_home / ".gemini" / "skills").exists()
+
+
+def test_hook_bridge_load_safety_policy_reads_v2_and_legacy_rules(tmp_path):
+    sys.path.insert(0, str(REPO_ROOT / "skills" / "yani-skill" / "scripts"))
+    try:
+        import hook_bridge
+    finally:
+        sys.path.pop(0)
+
+    policy_dir = tmp_path / "policies"
+    policy_dir.mkdir()
+    (policy_dir / "yani-safety.toml").write_text(
+        """
+schema_version = "2.0"
+
+[gate_policy.gates.gitleaks]
+enabled = true
+fail_mode = "fail_closed"
+
+[mcp_servers.codegraph]
+fail_mode = "fail_closed"
+allowed_tools = ["codegraph_explore"]
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "rm -rf"
+decision = "ask_user"
+priority = 800
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    loaded = hook_bridge.load_safety_policy(tmp_path)
+    assert loaded["schema_version"] == "2.0"
+    assert loaded["gate_policy"]["gates"]["gitleaks"]["fail_mode"] == "fail_closed"
+    assert loaded["mcp_servers"]["codegraph"]["allowed_tools"] == ["codegraph_explore"]
+    assert len(loaded["rule"]) == 1

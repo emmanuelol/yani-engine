@@ -18,8 +18,14 @@
         "--package=@colbymchenry/codegraph",
         "codegraph",
         "serve",
-        "--mcp"
-      ]
+        "--mcp",
+        "--no-telemetry"
+      ],
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      }
     }
   },
   "excludeTools": [

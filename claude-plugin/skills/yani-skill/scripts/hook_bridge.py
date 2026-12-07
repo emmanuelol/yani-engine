@@ -153,6 +153,30 @@ def _resolve_enforcement(cwd: Path) -> str:
     return "block"
 
 
+def load_safety_policy(repo_root: Path) -> dict[str, Any]:
+    """Load policies/yani-safety.toml (v1 or v2) with guarded tomllib."""
+    policy_path = repo_root / "policies" / "yani-safety.toml"
+    if not policy_path.is_file():
+        return {}
+    if tomllib is None:
+        print(
+            f"[hook_bridge] tomllib unavailable (Python <3.11); cannot parse {policy_path}",
+            file=sys.stderr,
+        )
+        return {}
+    data = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+    return {
+        "schema_version": str(data.get("schema_version", "1.0")),
+        "gate_policy": dict(data.get("gate_policy", {})),
+        "mcp_servers": dict(data.get("mcp_servers", {})),
+        "mcp_security": dict(data.get("mcp_security", {})),
+        "span_budgets": dict(data.get("span_budgets", {})),
+        "plane_t": dict(data.get("plane_t", {})),
+        "blast_radius": dict(data.get("blast_radius", {})),
+        "rule": list(data.get("rule", [])),
+    }
+
+
 def _allow(host: str, reason: str | None = None, extra: dict[str, Any] | None = None) -> int:
     if host == "gemini":
         out: dict[str, Any] = {"decision": "allow"}
