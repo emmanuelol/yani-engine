@@ -90,7 +90,15 @@ class AgentRunner:
             session_id=session_id,
         )
 
-    async def _send_message_with_backoff(self, chat_session, payload, active_provider):
+    async def _send_message_with_backoff(
+        self,
+        chat_session,
+        payload,
+        active_provider,
+        *,
+        task_id: str | None = None,
+        session_id: str | None = None,
+    ):
         max_retries = 8
         base_delay = 15
         total_elapsed = 0
@@ -164,6 +172,17 @@ class AgentRunner:
                             f"before retry {attempt+1}/{max_retries}..."
                         )
                         total_elapsed += delay
+                        self._emit_journal(
+                            "heartbeat",
+                            {
+                                "task_id": task_id,
+                                "attempt": attempt + 1,
+                                "delay_seconds": round(delay, 2),
+                                "total_elapsed_seconds": round(total_elapsed, 2),
+                            },
+                            critical=False,
+                            session_id=session_id,
+                        )
                         await asyncio.sleep(delay)
                     else:
                         record_llm_latency(model_name, time.time() - start_t, status="error")
@@ -214,7 +233,13 @@ class AgentRunner:
         print("\n📡 [NETWORK] Dispatching payload to LLM... (Awaiting response)")
         t0 = time.time()
 
-        response = await self._send_message_with_backoff(chat_session, initial_payload, active_provider)
+        response = await self._send_message_with_backoff(
+            chat_session,
+            initial_payload,
+            active_provider,
+            task_id=task_id,
+            session_id=session_id,
+        )
         self._record_tokens(response, initial_payload)
         self._record_llm_turn(response, active_provider, task_id, session_id=session_id)
 
@@ -377,7 +402,13 @@ class AgentRunner:
             print(f"\n📡 [NETWORK] Returning {len(parts)} tool result(s) to LLM... (Awaiting response)")
             t1 = time.time()
 
-            response = await self._send_message_with_backoff(chat_session, parts, active_provider)
+            response = await self._send_message_with_backoff(
+                chat_session,
+                parts,
+                active_provider,
+                task_id=task_id,
+                session_id=session_id,
+            )
             print(f"⏱️ [NETWORK] LLM responded in {time.time() - t1:.1f}s")
 
             # [THE SLIDING WINDOW: History Pruning]

@@ -383,3 +383,75 @@ async def test_orchestrator_double_signal_and_cancelled_error_cleanup(tmp_path):
         assert orch._signal_tasks == set()
     finally:
         os.chdir(orig)
+
+
+@pytest.mark.asyncio
+async def test_backoff_emits_heartbeat_journal_event(tmp_path):
+    from types import SimpleNamespace
+    from yani_engine.core.agent_loop import AgentRunner
+    from yani_engine.core.journal import AsyncSessionJournal
+
+    journal = AsyncSessionJournal(tmp_path)
+    orch = SimpleNamespace(journal=journal, active_session_id="S-hb", model="test-model")
+    runner = AgentRunner(orch)  # type: ignore[arg-type]
+
+    calls = 0
+
+    class FakeProvider:
+        async def send_message(self, _chat, _payload):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                err = RuntimeError("429 RESOURCE_EXHAUSTED")
+                err.status_code = 429  # type: ignore[attr-defined]
+                raise err
+            return SimpleNamespace(text="ok", usage=None, stop_reason="end_turn")
+
+    with patch("yani_engine.core.agent_loop.asyncio.sleep", new_callable=AsyncMock):
+        res = await runner._send_message_with_backoff(
+            None,
+            "hello",
+            FakeProvider(),
+            task_id="T-hb",
+            session_id="S-hb",
+        )
+    assert res.text == "ok"
+    await journal.flush()
+    events = await journal.read_events("S-hb")
+    heartbeats = [e for e in events if e["event"] == "heartbeat"]
+    assert len(heartbeats) == 1
+    assert heartbeats[0]["data"]["task_id"] == "T-hb"
+    assert heartbeats[0]["data"]["attempt"] == 1
+
+
+@pytest.mark.asyncio
+async def test_telemetry_bind_journal_session_does_not_duplicate_domain_events(tmp_path):
+    from types import SimpleNamespace
+    from yani_engine.core.agent_loop import AgentRunner
+    from yani_engine.core.journal import AsyncSessionJournal
+    from yani_engine.core.telemetry import bind_journal_session, get_logger
+
+    journal = AsyncSessionJournal(tmp_path)
+    bind_journal_session(journal, "S-nodup")
+    try:
+        log = get_logger("test_nodup")
+        log.info("task_started", task_id="T-1")
+        log.info("llm_turn", task_id="T-1")
+        log.info("tool_call", tool="read_file")
+        log.info("task_completed", task_id="T-1")
+
+        orch = SimpleNamespace(journal=journal, active_session_id="S-nodup", model="test-model")
+        runner = AgentRunner(orch)  # type: ignore[arg-type]
+        runner._record_llm_turn(
+            SimpleNamespace(usage=None, stop_reason="end_turn"),
+            SimpleNamespace(),
+            "T-1",
+            session_id="S-nodup",
+        )
+        await journal.flush()
+        events = await journal.read_events("S-nodup")
+        llm_turns = [e for e in events if e["event"] == "llm_turn"]
+        assert len(llm_turns) == 1
+        assert not [e for e in events if e["event"] in ("task_started", "tool_call", "task_completed")]
+    finally:
+        bind_journal_session(None, None)
