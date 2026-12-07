@@ -240,10 +240,13 @@ class LLMOrchestrator:
 
         if command == "resume":
             from yani_engine.commands.resume_handler import handle_resume
-            result = await handle_resume(self, args)
+            resume_args = list(args or [])
+            if getattr(config, "force_resume", False) and "--force" not in resume_args:
+                resume_args.append("--force")
+            result = await handle_resume(self, resume_args)
             if result != "execute":
                 return
-            args = [a for a in args if a != "--force"]
+            args = [a for a in resume_args if a != "--force"]
             command = "execute"
 
         # Skip MCP initialization for commands that do not need structural code analysis or semantic search

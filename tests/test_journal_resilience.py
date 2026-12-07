@@ -178,6 +178,7 @@ async def test_resume_handler_double_invocation_idempotency(tmp_path):
         j = AsyncSessionJournal(tmp_path)
         await j.append_event("S-1", "task_started", {"task_id": "T-001"}, critical=True)
         await j.update_index(lambda idx: idx["sessions"].setdefault("S-1", {"session_id": "S-1", "status": "interrupted"}))
+        (tmp_path / ".yani" / "journal").mkdir(parents=True, exist_ok=True)
         orch = MagicMock()
         orch.journal = j
         with patch("yani_engine.core.config.config.verbose", False):
@@ -262,6 +263,7 @@ async def test_resume_handler_blocks_headless_on_git_drift_unless_forced(tmp_pat
                 {"session_id": "S-drift", "status": "interrupted", "git_head": "deadbeef", "branch": "other"}
             )
         )
+        (tmp_path / ".yani" / "journal").mkdir(parents=True, exist_ok=True)
         orch = MagicMock()
         orch.journal = j
         with patch("yani_engine.core.config.config.verbose", False):
@@ -306,3 +308,48 @@ async def test_archiver_preserves_interrupted_sessions_and_referenced_blobs(tmp_
     assert (jdir / "archive" / "S-done.jsonl").is_file()
     assert ref_blob.is_file(), "referenced blob in unarchived interrupted session must survive LRU"
     assert not orphan_blob.exists(), "unreferenced blob must be evicted under cap"
+
+
+@pytest.mark.asyncio
+async def test_resume_handler_fails_closed_on_journal_io_error_and_rejects_positional_force(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from yani_engine.commands.resume_handler import handle_resume
+    from yani_engine.core.state import _invalidate_task_cache
+
+    orig = os.getcwd()
+    os.chdir(tmp_path)
+    _invalidate_task_cache()
+    try:
+        (tmp_path / "memory.md").write_text(
+            "## Task Registry\n| Task ID | Title | Type | Status | Owner | Depends On | Assigned Session | Checkpoint |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "| T-001 | Build | task | interrupted | claude | - | S-1 | - |\n",
+            encoding="utf-8",
+        )
+        (tmp_path / ".yani" / "journal").mkdir(parents=True, exist_ok=True)
+        orch = MagicMock()
+        orch.journal = MagicMock()
+        orch.journal.read_index = AsyncMock(side_effect=OSError("journal unreadable"))
+        with patch("yani_engine.core.config.config.verbose", False), \
+             patch("yani_engine.core.config.config.force_resume", False):
+            assert await handle_resume(orch, []) is None
+            assert await handle_resume(orch, ["--", "--force"]) is None
+    finally:
+        _invalidate_task_cache()
+        os.chdir(orig)
+
+
+@pytest.mark.asyncio
+async def test_archiver_rotates_stale_s_hook_logs(tmp_path):
+    from yani_engine.core.archiver import archive_stale_journal_sessions
+
+    jdir = tmp_path / ".yani" / "journal"
+    jdir.mkdir(parents=True)
+    hook_log = jdir / "S-hook-9999.jsonl"
+    hook_log.write_text('{"seq":1,"event":"hook_decision"}\n', encoding="utf-8")
+    old_t = time.time() - (40 * 86400)
+    os.utime(hook_log, (old_t, old_t))
+
+    await archive_stale_journal_sessions(tmp_path, retention_days=30, max_blob_bytes=1024 * 1024)
+    assert not hook_log.exists()
+    assert (jdir / "archive" / "S-hook-9999.jsonl").is_file()

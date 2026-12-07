@@ -169,3 +169,20 @@ async def test_telemetry_contextvar_isolation_and_archiver_without_memory_md(tmp
         assert (tmp_path / ".yani" / "journal" / "archive" / "S-nomem.jsonl").is_file()
     finally:
         os.chdir(orig)
+
+
+def test_config_journal_heartbeat_default_900_and_cli_force(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from yani_engine.core.config import AppConfig
+    from yani_engine.cli import main as cli_main
+
+    cfg = AppConfig()
+    assert cfg.journal_heartbeat_seconds == 900
+    assert cfg.force_resume is False
+
+    mock_orch = MagicMock()
+    mock_orch.run = AsyncMock()
+    monkeypatch.setattr("sys.argv", ["yani", "resume", "--force"])
+    with patch("yani_engine.cli.main.LLMOrchestrator", return_value=mock_orch):
+        cli_main.main()
+    mock_orch.run.assert_awaited_once_with("resume", ["--force"])

@@ -15,6 +15,7 @@ async def main_async():
     parser.add_argument("--budget-limit", type=int)
     parser.add_argument("--budget-threshold", type=int)
     parser.add_argument("--start-at", type=int)
+    parser.add_argument("--force", action="store_true", help="Force resume despite git drift or unreadable journal")
     
     args, unknown = parser.parse_known_args()
 
@@ -29,10 +30,15 @@ async def main_async():
     if args.budget_limit: config.budget_limit = args.budget_limit
     if args.budget_threshold: config.budget_threshold_pct = args.budget_threshold
     if args.start_at: config.start_at_index = args.start_at
+    if args.force: config.force_resume = True
+
+    extra_args = list(unknown)
+    if args.force and "--force" not in extra_args:
+        extra_args.append("--force")
 
     # Orchestrator no longer needs initialization parameters!
     cli = LLMOrchestrator()
-    await cli.run(args.command, unknown)
+    await cli.run(args.command, extra_args)
 
 def main():
     try:

@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from yani_engine.core._journal_core import _referenced_blobs, evict_blobs_lru, journal_lock
+from yani_engine.core._journal_core import evict_blobs_lru, journal_lock, referenced_blobs
 from yani_engine.core.config import config
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import ASTMemoryMapper, split_markdown_cells, format_markdown_row
@@ -71,12 +71,12 @@ async def archive_stale_journal_sessions(
                         mtime = p.stat().st_mtime
                     except OSError:
                         continue
-                    if status == "completed" and mtime < cutoff:
+                    if (status == "completed" or sid.startswith("S-hook-")) and mtime < cutoff:
                         os.replace(p, archive_dir / p.name)
                 evict_blobs_lru(
                     locked_dir / "blobs",
                     blob_cap,
-                    protected=_referenced_blobs(locked_dir),
+                    protected=referenced_blobs(locked_dir),
                 )
         except OSError:
             pass
