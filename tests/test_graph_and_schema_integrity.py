@@ -186,3 +186,82 @@ async def test_consensus_blast_radius_dedup_blocking_and_fail_closed(tmp_path):
             "Service.run", "app/svc.py", lsp_enabled=True, repo_root=tmp_path
         )
 
+
+def test_symbol_ref_normalizes_dot_slash_and_dedups():
+    from yani_engine.core.planner import SymbolRef
+
+    a = SymbolRef("./app/svc.py", "Service.run")
+    b = SymbolRef("app/svc.py", "Service.run")
+    assert a == b
+    assert len({a, b}) == 1
+    assert a.key() == "app/svc.py::Service.run"
+
+
+@pytest.mark.asyncio
+async def test_plain_text_lsp_fallback_and_fail_closed(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from yani_engine.core.planner import SymbolRef, WavePlanner
+    from yani_engine.core.types import DependencyGraphError
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "svc.py").write_text(
+        "def helper():\n    return 1\n",
+        encoding="utf-8",
+    )
+
+    lsp_sess = AsyncMock()
+    lsp_sess.call_tool.return_value = SimpleNamespace(
+        content=[SimpleNamespace(text="./app/svc.py:2:5 reference to helper")]
+    )
+    planner = WavePlanner(mcp_sessions={"mcp_language_server": lsp_sess})
+    radius = await planner.compute_consensus_blast_radius(
+        "helper", "app/svc.py", line=1, repo_root=tmp_path
+    )
+    assert SymbolRef("app/svc.py", "helper") in radius.lsp_symbols
+
+    # Unparseable non-JSON text fails closed
+    lsp_sess.call_tool.return_value = SimpleNamespace(
+        content=[SimpleNamespace(text="ERROR: workspace index corrupted")]
+    )
+    with pytest.raises(DependencyGraphError):
+        await planner.compute_consensus_blast_radius(
+            "helper", "app/svc.py", line=1, repo_root=tmp_path
+        )
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_sweep_enforces_guard_budget_and_non_json_fail_closed():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+    from yani_engine.core.task_executor import run_scoped_diagnostics_sweep
+
+    guard = MagicMock(spec=McpPolicyGuard)
+    guard._span_budgets_ms = {"diagnostics_sweep": 30000}
+    lsp_sess = AsyncMock()
+    lsp_sess.call_tool.return_value = SimpleNamespace(
+        content=[SimpleNamespace(text="unparseable raw diagnostic line")]
+    )
+    orch = SimpleNamespace(
+        mcp_sessions={"mcp_language_server": lsp_sess},
+        mcp_policy_guard=guard,
+    )
+    has_err, digest = await run_scoped_diagnostics_sweep(
+        orch,
+        edited_files={"a.py"},
+        direct_dependents=set(),
+        transitive_dependents=set(),
+        pre_sources={"a.py": "def f(): pass"},
+        post_sources={"a.py": "def f(): pass"},
+        lsp_enabled=True,
+    )
+    guard.authorize_call.assert_called_once_with(
+        "mcp_language_server", "diagnostics", {"filePath": "a.py"}
+    )
+    assert has_err is True
+    assert "LSP_RAW" in digest
+
+

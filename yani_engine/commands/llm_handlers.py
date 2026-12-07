@@ -28,49 +28,89 @@ from __future__ import annotations
 import asyncio
 import glob
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
-from yani_engine.core.mcp_policy import SpanBudgetClass
-from yani_engine.core.telemetry import trace_span
+from yani_engine.core.mcp_policy import McpPolicyGuard, SpanBudgetClass
 from yani_engine.core.review_ui import batch_diff_review
+from yani_engine.core.telemetry import get_logger, trace_span
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
 
 
+def _find_probe_python_file(repo_root: Path) -> str | None:
+    """Return a valid relative Python file path for LSP warmup, or None if none exists."""
+    for candidate in repo_root.rglob("*.py"):
+        try:
+            rel = candidate.relative_to(repo_root).as_posix()
+        except ValueError:
+            continue
+        if not rel.startswith((".git/", ".venv/", "venv/", "__pycache__/")):
+            return rel
+    return None
+
+
 async def warmup_plane_b(orchestrator: "LLMOrchestrator") -> dict[str, object]:
-    """Warm up CodeGraph + LSP under SpanBudgetClass.WARMUP (60000ms)."""
+    """Warm up CodeGraph + LSP concurrently under SpanBudgetClass.WARMUP (60000ms)."""
     warmup_ms = 60000
     guard = getattr(orchestrator, "mcp_policy_guard", None)
+    if guard is None:
+        try:
+            guard = McpPolicyGuard.from_repo(Path.cwd())
+        except Exception:
+            guard = None
     if guard is not None and hasattr(guard, "_span_budgets_ms"):
         warmup_ms = int(guard._span_budgets_ms.get(SpanBudgetClass.WARMUP.value, 60000))
     timeout_s = warmup_ms / 1000.0
+    logger = get_logger("plane_b.warmup")
     warmed: list[str] = []
+
+    async def _probe_codegraph() -> str | None:
+        try:
+            if guard is not None:
+                guard.authorize_call("codegraph", "codegraph_status", {})
+            await asyncio.wait_for(
+                sessions["codegraph"].call_tool("codegraph_status", arguments={}),
+                timeout=timeout_s,
+            )
+            return "codegraph"
+        except Exception as exc:
+            logger.warning("CodeGraph warmup failed", error=str(exc))
+            return None
+
+    async def _probe_lsp() -> str | None:
+        probe_file = _find_probe_python_file(Path.cwd())
+        if not probe_file:
+            logger.warning("LSP warmup skipped: no Python probe file found")
+            return None
+        try:
+            args = {"filePath": probe_file}
+            if guard is not None:
+                guard.authorize_call("mcp_language_server", "diagnostics", args)
+            await asyncio.wait_for(
+                sessions["mcp_language_server"].call_tool("diagnostics", arguments=args),
+                timeout=timeout_s,
+            )
+            return "mcp_language_server"
+        except Exception as exc:
+            logger.warning("LSP warmup failed", file=probe_file, error=str(exc))
+            return None
 
     async with trace_span(
         "plane_b.warmup",
         {"mcp.span_budget_class": SpanBudgetClass.WARMUP.value, "mcp.timeout_ms": warmup_ms},
     ):
         sessions = getattr(orchestrator, "mcp_sessions", {}) or {}
+        tasks = []
         if "codegraph" in sessions:
-            try:
-                await asyncio.wait_for(
-                    sessions["codegraph"].call_tool("codegraph_status", arguments={}),
-                    timeout=timeout_s,
-                )
-                warmed.append("codegraph")
-            except Exception:
-                pass
+            tasks.append(_probe_codegraph())
         if "mcp_language_server" in sessions:
-            try:
-                await asyncio.wait_for(
-                    sessions["mcp_language_server"].call_tool("diagnostics", arguments={"filePath": "."}),
-                    timeout=timeout_s,
-                )
-                warmed.append("mcp_language_server")
-            except Exception:
-                pass
+            tasks.append(_probe_lsp())
+        if tasks:
+            results = await asyncio.gather(*tasks)
+            warmed.extend(r for r in results if r is not None)
 
     return {
         "warmed": warmed,

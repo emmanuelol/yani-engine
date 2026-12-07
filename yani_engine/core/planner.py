@@ -1,13 +1,18 @@
 import ast
+import asyncio
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from yani_engine.core.mcp_policy import DEFAULT_SPAN_BUDGETS_MS, McpPolicyGuard, SpanBudgetClass
 from yani_engine.core.state import TaskRegistryState, execute_impact_analysis_safe, get_dynamic_timeout
 from yani_engine.core.telemetry import record_consensus_disagreement
 from yani_engine.core.types import DependencyGraphError
+
+_PLAIN_LSP_REF_RE = re.compile(r"^(?:file://)?(.+?):(\d+)(?::\d+)?(?:\s.*)?$")
 
 
 @dataclass(frozen=True)
@@ -17,9 +22,12 @@ class SymbolRef:
     path: str
     qualname: str
 
-    def key(self) -> str:
+    def __post_init__(self) -> None:
         norm_path = self.path.replace("\\", "/").removeprefix("./")
-        return f"{norm_path}::{self.qualname}"
+        object.__setattr__(self, "path", norm_path)
+
+    def key(self) -> str:
+        return f"{self.path}::{self.qualname}"
 
 
 @dataclass(frozen=True)
@@ -66,6 +74,8 @@ def resolve_enclosing_symbol(
                         best_span = span
                         best_parts = parts
                     _visit(child, parts)
+            else:
+                _visit(child, prefix)
 
     _visit(tree, [])
     qualname = ".".join(best_parts) if best_parts else "<module>"
@@ -91,13 +101,39 @@ def _parse_ast_impact_payload(raw_text: str) -> set[SymbolRef]:
     return out
 
 
+def _normalize_rel_path(file_val: str, repo_root: Path) -> str:
+    if file_val.startswith("file://"):
+        file_val = file_val[len("file://") :]
+    try:
+        return str(Path(file_val).resolve().relative_to(repo_root.resolve())).replace("\\", "/")
+    except Exception:
+        return file_val.replace("\\", "/").removeprefix("./")
+
+
 def _parse_lsp_references_payload(raw_text: str, repo_root: Path) -> set[SymbolRef]:
-    if not raw_text.strip():
+    stripped = raw_text.strip()
+    if not stripped:
         return set()
     try:
-        data = json.loads(raw_text)
+        data = json.loads(stripped)
     except json.JSONDecodeError:
-        return set()
+        out: set[SymbolRef] = set()
+        for raw_line in stripped.splitlines():
+            line_str = raw_line.strip()
+            if not line_str:
+                continue
+            m = _PLAIN_LSP_REF_RE.match(line_str)
+            if not m:
+                continue
+            rel = _normalize_rel_path(m.group(1), repo_root)
+            line_no = int(m.group(2))
+            if rel:
+                out.add(resolve_enclosing_symbol(rel, line_no, repo_root=repo_root))
+        if not out:
+            raise DependencyGraphError(
+                f"Unparseable LSP references payload (fail-closed): {stripped[:200]}"
+            )
+        return out
 
     refs = data if isinstance(data, list) else data.get("references", data.get("locations", []))
     out: set[SymbolRef] = set()
@@ -105,12 +141,7 @@ def _parse_lsp_references_payload(raw_text: str, repo_root: Path) -> set[SymbolR
         if not isinstance(item, dict):
             continue
         file_val = str(item.get("path") or item.get("file") or item.get("uri") or "")
-        if file_val.startswith("file://"):
-            file_val = file_val[len("file://") :]
-        try:
-            rel = str(Path(file_val).resolve().relative_to(repo_root.resolve())).replace("\\", "/")
-        except Exception:
-            rel = file_val.replace("\\", "/").removeprefix("./")
+        rel = _normalize_rel_path(file_val, repo_root)
         line = int(item.get("line", 1))
         if rel:
             out.add(resolve_enclosing_symbol(rel, line, repo_root=repo_root))
@@ -159,17 +190,28 @@ class WavePlanner:
         max_union_symbols: int = 20,
         lsp_enabled: bool = True,
         repo_root: Path | None = None,
+        policy_guard: McpPolicyGuard | None = None,
     ) -> ConsensusBlastRadius:
         """Compute |AST union LSP| blast radius over canonical SymbolRef keys."""
         root = repo_root or Path.cwd()
+        guard = policy_guard or McpPolicyGuard.from_repo(root)
+        budgets = getattr(guard, "_span_budgets_ms", DEFAULT_SPAN_BUDGETS_MS)
+        query_timeout_s = max(int(budgets.get(SpanBudgetClass.QUERY.value, 5000)), 1) / 1000.0
+
         ast_syms: set[SymbolRef] = set()
         if "codegraph" in self.mcp_sessions:
-            cg_res = await self.mcp_sessions["codegraph"].call_tool(
-                "codegraph_impact",
-                arguments={"target": target_symbol, "projectPath": str(root)},
+            cg_args = {"target": target_symbol, "projectPath": str(root)}
+            guard.authorize_call("codegraph", "codegraph_impact", cg_args)
+            cg_res = await asyncio.wait_for(
+                self.mcp_sessions["codegraph"].call_tool(
+                    "codegraph_impact",
+                    arguments=cg_args,
+                ),
+                timeout=query_timeout_s,
             )
             raw_cg = "\n".join(x.text for x in getattr(cg_res, "content", []) if hasattr(x, "text"))
-            ast_syms = _parse_ast_impact_payload(raw_cg)
+            bounded_cg = guard.bound_output("codegraph", "codegraph_impact", raw_cg).content
+            ast_syms = _parse_ast_impact_payload(bounded_cg)
 
         lsp_syms: set[SymbolRef] = set()
         degraded_ast_only = False
@@ -181,14 +223,22 @@ class WavePlanner:
                     "LSP circuit/session unavailable; fail-closed consensus aborted"
                 )
             try:
-                lsp_res = await self.mcp_sessions["mcp_language_server"].call_tool(
-                    "references",
-                    arguments={"symbolName": target_symbol, "filePath": file_path, "line": line},
+                lsp_args = {"symbolName": target_symbol, "filePath": file_path, "line": line}
+                guard.authorize_call("mcp_language_server", "references", lsp_args)
+                lsp_res = await asyncio.wait_for(
+                    self.mcp_sessions["mcp_language_server"].call_tool(
+                        "references",
+                        arguments=lsp_args,
+                    ),
+                    timeout=query_timeout_s,
                 )
                 raw_lsp = "\n".join(
                     x.text for x in getattr(lsp_res, "content", []) if hasattr(x, "text")
                 )
+                guard.bound_output("mcp_language_server", "references", raw_lsp)
                 lsp_syms = _parse_lsp_references_payload(raw_lsp, root)
+            except DependencyGraphError:
+                raise
             except Exception as exc:
                 raise DependencyGraphError(f"LSP consensus query failed (fail-closed): {exc}") from exc
 
@@ -262,7 +312,7 @@ class WavePlanner:
                 if all(d in completed_task_ids for d in t['deps']):
                     task_files = set(t.get('outputs', []))
 
-                    # [SEMANTIC DEPENDENCY CHECK] Detect import coupling between task outputs
+                    # [SEMANTIC DEPENDENCY CHECK] Detect import coupling & consensus blast radius between task outputs
                     import_coupled = False
                     for claimed_file in claimed_files_in_wave:
                         for task_file in task_files:
@@ -271,6 +321,16 @@ class WavePlanner:
                                 break
                         if import_coupled:
                             break
+                    if not import_coupled and ("codegraph" in self.mcp_sessions or "mcp_language_server" in self.mcp_sessions):
+                        for task_file in task_files:
+                            consensus = await self.compute_consensus_blast_radius(
+                                target_symbol=Path(task_file).stem,
+                                file_path=task_file,
+                                lsp_enabled="mcp_language_server" in self.mcp_sessions,
+                            )
+                            if set(consensus.dependent_files).intersection(claimed_files_in_wave):
+                                import_coupled = True
+                                break
 
                     if not task_files or (not task_files.intersection(claimed_files_in_wave) and not import_coupled):
                         current_wave.append(t)

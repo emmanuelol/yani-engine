@@ -272,10 +272,12 @@ async def _safe_async_execute(
 
 async def execute_bash(command: str, sandbox_mode: str = "yani-base", task_id: str = None, worker_id: str = None) -> str:
     work_dir = os.getcwd() if sandbox_mode == "native" else "/workspace"
+    q_work_dir = shlex.quote(work_dir)
     wt_env = build_worktree_env(work_dir)
     env_wrapper = (
-        f"export PYTHONPATH={work_dir}:$PYTHONPATH "
-        f"CODEGRAPH_NO_DAEMON=1 DO_NOT_TRACK=1 WORKTREE_PATH={work_dir} && {command}"
+        f"export PYTHONPATH={q_work_dir}:$PYTHONPATH "
+        f"CODEGRAPH_NO_DAEMON=1 DO_NOT_TRACK=1 "
+        f"WORKTREE_PATH={q_work_dir} YANI_LSP_WORKSPACE={q_work_dir} && {command}"
     )
 
     user_map = f"{os.getuid()}:{os.getgid()}"

@@ -8,7 +8,7 @@
 # Used by: yani_engine/core/sandbox.py, install.sh
 
 FROM golang:1.24-bookworm AS lsp-builder
-RUN go install github.com/isaacphi/mcp-language-server@v0.1.1
+RUN CGO_ENABLED=0 go install github.com/isaacphi/mcp-language-server@v0.1.1
 
 FROM python:3.12-slim AS base
 

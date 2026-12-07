@@ -1,5 +1,6 @@
-import pytest
 import os
+
+import pytest
 
 def test_split_brain_sandbox():
     """Verify that file writes accurately sync to Docker shadow mounts."""

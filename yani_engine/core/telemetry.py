@@ -87,6 +87,8 @@ def init_telemetry(
     """
     global _TRACER_PROVIDER, _METER_PROVIDER, _IS_INITIALIZED
     global _TOKEN_COUNTER, _LLM_LATENCY_HISTOGRAM, _MCP_DURATION_HISTOGRAM, _CIRCUIT_BREAKER_COUNTER
+    global _CONSENSUS_DISAGREEMENT_TOTAL
+    _CONSENSUS_DISAGREEMENT_TOTAL = 0
 
     # 1. Configure structlog
     processors = [
@@ -189,6 +191,7 @@ def shutdown_telemetry() -> None:
     """Flushes and shuts down active TracerProvider and MeterProvider."""
     global _TRACER_PROVIDER, _METER_PROVIDER, _IS_INITIALIZED
     global _TOKEN_COUNTER, _LLM_LATENCY_HISTOGRAM, _MCP_DURATION_HISTOGRAM, _CIRCUIT_BREAKER_COUNTER
+    global _CONSENSUS_DISAGREEMENT_TOTAL
     if _TRACER_PROVIDER is not None:
         try:
             _TRACER_PROVIDER.shutdown()
@@ -207,6 +210,7 @@ def shutdown_telemetry() -> None:
     _LLM_LATENCY_HISTOGRAM = None
     _MCP_DURATION_HISTOGRAM = None
     _CIRCUIT_BREAKER_COUNTER = None
+    _CONSENSUS_DISAGREEMENT_TOTAL = 0
     _IS_INITIALIZED = False
 
 

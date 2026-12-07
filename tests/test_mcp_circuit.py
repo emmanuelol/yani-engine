@@ -545,3 +545,23 @@ async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tm
                 await cg_wrapper()
 
 
+def test_lsp_profile_and_policy_guard_blocks_write_tools():
+    import json
+    from pathlib import Path
+
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    repo_root = Path(__file__).resolve().parent.parent
+    lsp_cfg = json.loads((repo_root / "profiles" / "lsp.mcp.json").read_text(encoding="utf-8"))
+    srv = lsp_cfg["mcpServers"]["mcp_language_server"]
+    assert "${WORKTREE_PATH}" in srv["args"]
+
+    guard = McpPolicyGuard.from_repo(repo_root)
+    guard.authorize_call("mcp_language_server", "diagnostics", {"filePath": "a.py"})
+    guard.authorize_call("mcp_language_server", "references", {"symbolName": "f"})
+    for blocked in ("edit_file", "rename_symbol"):
+        with pytest.raises(PermissionError):
+            guard.authorize_call("mcp_language_server", blocked, {})
+
+
+
