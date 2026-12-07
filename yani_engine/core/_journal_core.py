@@ -30,6 +30,7 @@ else:
 SCHEMA_VERSION = 1
 DEFAULT_MAX_BLOB_BYTES = 50 * 1024 * 1024  # 50 MB LRU cap
 BLOB_OFFLOAD_THRESHOLD = 3072  # Keep JSONL lines safely below PIPE_BUF (4 KB)
+DEFAULT_HEARTBEAT_SECONDS = 300  # Cross-host active session staleness threshold
 
 _SENSITIVE_KEYS = {
     "api_key",
@@ -161,7 +162,7 @@ def atomic_write_json(target: Path, payload: Any, *, mode: int = 0o600) -> None:
 
 
 @contextlib.contextmanager
-def journal_lock(root: str | Path) -> Iterator[Path]:
+def journal_lock(root: str | Path, *, nonblocking: bool = False) -> Iterator[Path]:
     """Acquire exclusive OS-level cooperative lock on .yani/journal/.lock."""
     jdir = _ensure_journal_dirs(root)
     lock_path = jdir / ".lock"
@@ -169,9 +170,16 @@ def journal_lock(root: str | Path) -> Iterator[Path]:
     _chmod_0600(lock_path)
     try:
         if os.name == "nt":  # pragma: no cover
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+            try:
+                msvcrt.locking(fd, mode, 1)
+            except OSError as exc:
+                if nonblocking:
+                    raise BlockingIOError("journal lock is held by another process") from exc
+                raise
         else:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+            fcntl.flock(fd, flags)
         try:
             yield jdir
         finally:
@@ -210,7 +218,25 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
-def evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None = None) -> None:
+def _referenced_blobs(jdir: Path) -> set[str]:
+    """Return blob filenames (<sha256>.json) referenced by unarchived .jsonl logs."""
+    referenced: set[str] = set()
+    if not jdir.is_dir():
+        return referenced
+    for p in jdir.glob("*.jsonl"):
+        for ev in _read_events_unlocked(p):
+            sha = ev.get("blob_sha256")
+            if isinstance(sha, str) and sha:
+                referenced.add(f"{sha}.json")
+    return referenced
+
+
+def evict_blobs_lru(
+    blobs_dir: Path,
+    max_blob_bytes: int,
+    keep_name: str | None = None,
+    protected: set[str] | None = None,
+) -> None:
     if max_blob_bytes <= 0 or not blobs_dir.is_dir():
         return
     entries: list[tuple[float, int, Path]] = []
@@ -233,6 +259,8 @@ def evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None 
         if total <= max_blob_bytes:
             break
         if keep_name and p.name == keep_name:
+            continue
+        if protected and p.name in protected:
             continue
         try:
             p.unlink()
@@ -262,7 +290,12 @@ def _write_blob_unlocked(
             os.utime(target, (now, now))
         except OSError:
             pass
-    evict_blobs_lru(blobs_dir, max_blob_bytes, keep_name=target.name)
+    evict_blobs_lru(
+        blobs_dir,
+        max_blob_bytes,
+        keep_name=target.name,
+        protected=_referenced_blobs(jdir),
+    )
     return digest
 
 
@@ -324,6 +357,39 @@ def _read_events_unlocked(jsonl_path: Path) -> list[dict[str, Any]]:
     return events
 
 
+def _read_last_seq_unlocked(jsonl_path: Path) -> int:
+    """Return last valid event seq by scanning backward from EOF without reading full history."""
+    if not jsonl_path.is_file():
+        return 0
+    size = jsonl_path.stat().st_size
+    if size == 0:
+        return 0
+    chunk_size = 4096
+    pos = size
+    tail = b""
+    with open(jsonl_path, "rb") as f:
+        while pos > 0:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            f.seek(pos, os.SEEK_SET)
+            buf = f.read(read_len) + tail
+            lines = buf.splitlines()
+            start_idx = 1 if pos > 0 else 0
+            for raw in reversed(lines[start_idx:]):
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and "seq" in parsed:
+                        return int(parsed["seq"])
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    continue
+            tail = lines[0] if lines else b""
+    events = _read_events_unlocked(jsonl_path)
+    return int(events[-1].get("seq", 0)) if events else 0
+
+
 def read_events(root: str | Path, session_id: str) -> list[dict[str, Any]]:
     """Read valid events for session_id, tolerating truncated trailing lines."""
     jsonl_path = journal_dir(root) / f"{session_id}.jsonl"
@@ -339,14 +405,14 @@ def append_event(
     critical: bool = True,
     ts: str | None = None,
     max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
+    nonblocking: bool = False,
 ) -> dict[str, Any]:
     """Append event to <session_id>.jsonl under OS lock with tail sanitization."""
-    with journal_lock(root) as jdir:
+    with journal_lock(root, nonblocking=nonblocking) as jdir:
         jsonl_path = jdir / f"{session_id}.jsonl"
         is_new_file = not jsonl_path.exists()
         truncated_bytes = _sanitize_jsonl_tail(jsonl_path)
-        existing = _read_events_unlocked(jsonl_path)
-        next_seq = (existing[-1].get("seq", 0) + 1) if existing else 1
+        next_seq = _read_last_seq_unlocked(jsonl_path) + 1
 
         clean_data = redact_secrets(data or {})
         record: dict[str, Any] = {
@@ -482,8 +548,12 @@ def update_index(root: str | Path, mutate: Callable[[dict[str, Any]], Any]) -> d
         return data
 
 
-def detect_session_status(entry: dict[str, Any]) -> str:
-    """Distinguish active local process from crashed/interrupted session via pid+hostname."""
+def detect_session_status(
+    entry: dict[str, Any],
+    *,
+    heartbeat_seconds: int = DEFAULT_HEARTBEAT_SECONDS,
+) -> str:
+    """Distinguish active local/remote process from crashed/interrupted session."""
     status = str(entry.get("status") or "unknown")
     if status != "active":
         return status
@@ -509,6 +579,20 @@ def detect_session_status(entry: dict[str, Any]) -> str:
             return "active"
         except OSError:
             return "interrupted"
+        return "active"
+
+    # Cross-host or missing local PID: classify via heartbeat staleness
+    last_ts_raw = entry.get("last_ts")
+    if isinstance(last_ts_raw, str) and last_ts_raw.strip() and heartbeat_seconds > 0:
+        try:
+            parsed = datetime.datetime.fromisoformat(last_ts_raw.strip())
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            age = (datetime.datetime.now(datetime.timezone.utc) - parsed).total_seconds()
+            if age > heartbeat_seconds:
+                return "interrupted"
+        except ValueError:
+            pass
     return "active"
 
 

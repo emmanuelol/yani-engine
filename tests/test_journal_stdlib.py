@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -174,3 +175,111 @@ def test_rebuild_index_keeps_session_active_after_task_completed_and_ignores_s_h
     journal.append_event(tmp_path, "S-multi-1", "session_completed", {})
     idx2 = journal.rebuild_index(tmp_path)
     assert idx2["sessions"]["S-multi-1"]["status"] == "completed"
+
+
+def test_referenced_blobs_protected_from_lru_eviction(tmp_path):
+    import journal  # type: ignore
+
+    ev = journal.append_event(
+        tmp_path,
+        "S-ref-1",
+        "pause",
+        {"large_evidence": "E" * 4096},
+        critical=True,
+    )
+    b_ref = ev["blob_sha256"]
+    blobs_dir = tmp_path / ".yani" / "journal" / "blobs"
+    ref_path = blobs_dir / f"{b_ref}.json"
+    assert ref_path.is_file()
+
+    b_orphan = journal.write_blob(tmp_path, {"orphan": "O" * 1000}, max_blob_bytes=10_000_000)
+    orphan_path = blobs_dir / f"{b_orphan}.json"
+    assert orphan_path.is_file()
+
+    # Make referenced blob OLDER than orphan, then trigger eviction with tight cap
+    old_t = time.time() - 100
+    os.utime(ref_path, (old_t, old_t))
+    b_new = journal.write_blob(tmp_path, {"new": "N" * 1000}, max_blob_bytes=ref_path.stat().st_size + 1200)
+    assert ref_path.is_file(), "Referenced blob in active/paused session must survive LRU eviction"
+    assert not orphan_path.exists(), "Unreferenced newer blob must be evicted before older referenced blob"
+    assert (blobs_dir / f"{b_new}.json").is_file()
+
+
+def test_detect_session_status_cross_host_heartbeat():
+    import datetime
+    import journal  # type: ignore
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stale_ts = (now - datetime.timedelta(seconds=600)).isoformat()
+    fresh_ts = (now - datetime.timedelta(seconds=30)).isoformat()
+
+    assert (
+        journal.detect_session_status(
+            {"status": "active", "hostname": "other-host.local", "pid": 999999, "last_ts": stale_ts},
+            heartbeat_seconds=300,
+        )
+        == "interrupted"
+    )
+    assert (
+        journal.detect_session_status(
+            {"status": "active", "hostname": "other-host.local", "pid": 999999, "last_ts": fresh_ts},
+            heartbeat_seconds=300,
+        )
+        == "active"
+    )
+    assert (
+        journal.detect_session_status(
+            {"status": "paused", "hostname": "other-host.local", "pid": 999999, "last_ts": stale_ts},
+            heartbeat_seconds=300,
+        )
+        == "paused"
+    )
+
+
+def test_journal_lock_nonblocking_raises_when_contended(tmp_path):
+    import journal  # type: ignore
+
+    journal.append_event(tmp_path, "S-lock", "session_start", {})
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time\n"
+                f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+                "import journal\n"
+                f"with journal.journal_lock({str(tmp_path)!r}):\n"
+                "    time.sleep(0.5)\n"
+            ),
+        ]
+    )
+    try:
+        # Wait briefly for child to acquire .lock
+        deadline = time.time() + 2.0
+        raised = False
+        while time.time() < deadline:
+            try:
+                journal.append_event(tmp_path, "S-lock", "hook_decision", {}, critical=False, nonblocking=True)
+                time.sleep(0.02)
+            except BlockingIOError:
+                raised = True
+                break
+        assert raised, "Expected BlockingIOError when journal lock is held by another process"
+    finally:
+        holder.wait(timeout=5)
+
+
+def test_append_event_tail_seq_matches_and_recovers_midline(tmp_path):
+    import journal  # type: ignore
+
+    for i in range(1, 26):
+        ev = journal.append_event(tmp_path, "S-tail", "allow", {"i": i}, critical=False)
+        assert ev["seq"] == i
+
+    jsonl_path = tmp_path / ".yani" / "journal" / "S-tail.jsonl"
+    with open(jsonl_path, "ab") as f:
+        f.write(b'{"schema_version":1,"seq":26,"corrupt')
+
+    ev26 = journal.append_event(tmp_path, "S-tail", "pause", {"next_scope": "ok"}, critical=True)
+    assert ev26["seq"] == 26
+    assert ev26["recovered_truncated_bytes"] > 0
