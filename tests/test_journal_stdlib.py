@@ -283,3 +283,59 @@ def test_append_event_tail_seq_matches_and_recovers_midline(tmp_path):
     ev26 = journal.append_event(tmp_path, "S-tail", "pause", {"next_scope": "ok"}, critical=True)
     assert ev26["seq"] == 26
     assert ev26["recovered_truncated_bytes"] > 0
+
+
+def test_default_heartbeat_is_900():
+    import journal  # type: ignore
+
+    assert journal.DEFAULT_HEARTBEAT_SECONDS == 900
+
+
+def test_detect_session_status_local_pid_reuse_staleness():
+    import socket
+    from datetime import datetime, timedelta, timezone
+    import journal  # type: ignore
+
+    host = socket.gethostname()
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=1000)).isoformat()
+    entry = {"status": "active", "pid": os.getpid(), "hostname": host, "last_ts": stale_ts}
+    assert journal.detect_session_status(entry) == "interrupted"
+
+    fresh_ts = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    entry_fresh = {"status": "active", "pid": os.getpid(), "hostname": host, "last_ts": fresh_ts}
+    assert journal.detect_session_status(entry_fresh) == "active"
+
+
+def test_referenced_blobs_public_and_cached(tmp_path, monkeypatch):
+    import journal  # type: ignore
+
+    jdir = tmp_path / ".yani" / "journal"
+    jdir.mkdir(parents=True)
+    log_path = jdir / "S-cache.jsonl"
+    log_path.write_text(json.dumps({"seq": 1, "blob_sha256": "abc123"}) + "\n", encoding="utf-8")
+
+    refs1 = journal.referenced_blobs(jdir)
+    assert refs1 == {"abc123.json"}
+    cache_path = jdir / ".blob_refs_cache.json"
+    assert cache_path.is_file()
+
+    def _fail_parse(_path):
+        raise AssertionError("_read_events_unlocked should not re-parse unchanged jsonl")
+
+    monkeypatch.setattr(journal, "_read_events_unlocked", _fail_parse)
+    refs2 = journal.referenced_blobs(jdir)
+    assert refs2 == {"abc123.json"}
+
+
+def test_evict_blobs_lru_warns_when_all_remaining_protected(tmp_path, capsys):
+    import journal  # type: ignore
+
+    blobs_dir = tmp_path / "blobs"
+    blobs_dir.mkdir(parents=True)
+    p1 = blobs_dir / "prot.json"
+    p1.write_bytes(b"x" * 100)
+
+    journal.evict_blobs_lru(blobs_dir, max_blob_bytes=10, protected={"prot.json"})
+    captured = capsys.readouterr()
+    assert p1.exists()
+    assert "warning" in captured.err.lower() or "protected" in captured.err.lower()

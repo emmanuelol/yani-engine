@@ -30,7 +30,7 @@ else:
 SCHEMA_VERSION = 1
 DEFAULT_MAX_BLOB_BYTES = 50 * 1024 * 1024  # 50 MB LRU cap
 BLOB_OFFLOAD_THRESHOLD = 3072  # Keep JSONL lines safely below PIPE_BUF (4 KB)
-DEFAULT_HEARTBEAT_SECONDS = 300  # Cross-host active session staleness threshold
+DEFAULT_HEARTBEAT_SECONDS = 900  # Cross-host / PID-reuse active session staleness threshold
 
 _SENSITIVE_KEYS = {
     "api_key",
@@ -218,17 +218,61 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
-def _referenced_blobs(jdir: Path) -> set[str]:
-    """Return blob filenames (<sha256>.json) referenced by unarchived .jsonl logs."""
+def referenced_blobs(jdir: Path) -> set[str]:
+    """Return blob filenames (<sha256>.json) referenced by unarchived .jsonl logs (mtime/size cached)."""
     referenced: set[str] = set()
     if not jdir.is_dir():
         return referenced
+
+    cache_path = jdir / ".blob_refs_cache.json"
+    files_cache: dict[str, dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cache, dict) and isinstance(raw_cache.get("files"), dict):
+                files_cache = raw_cache["files"]
+        except Exception:
+            files_cache = {}
+
+    new_cache: dict[str, dict[str, Any]] = {}
+    dirty = False
     for p in jdir.glob("*.jsonl"):
-        for ev in _read_events_unlocked(p):
-            sha = ev.get("blob_sha256")
-            if isinstance(sha, str) and sha:
-                referenced.add(f"{sha}.json")
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        cached = files_cache.get(p.name)
+        if (
+            isinstance(cached, dict)
+            and cached.get("mtime_ns") == st.st_mtime_ns
+            and cached.get("size") == st.st_size
+            and isinstance(cached.get("blobs"), list)
+        ):
+            blobs_list = [b for b in cached["blobs"] if isinstance(b, str) and b]
+        else:
+            dirty = True
+            seen_for_file: set[str] = set()
+            for ev in _read_events_unlocked(p):
+                sha = ev.get("blob_sha256")
+                if isinstance(sha, str) and sha:
+                    seen_for_file.add(f"{sha}.json")
+            blobs_list = sorted(seen_for_file)
+        new_cache[p.name] = {
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+            "blobs": blobs_list,
+        }
+        referenced.update(blobs_list)
+
+    if dirty or set(new_cache.keys()) != set(files_cache.keys()):
+        try:
+            atomic_write_json(cache_path, {"schema_version": SCHEMA_VERSION, "files": new_cache})
+        except OSError:
+            pass
     return referenced
+
+
+_referenced_blobs = referenced_blobs
 
 
 def evict_blobs_lru(
@@ -268,6 +312,12 @@ def evict_blobs_lru(
         except OSError:
             pass
 
+    if total > max_blob_bytes:
+        print(
+            f"[journal] warning: blob store size {total} bytes exceeds cap {max_blob_bytes} bytes; all remaining blobs are protected",
+            file=sys.stderr,
+        )
+
 
 def _write_blob_unlocked(
     root: str | Path,
@@ -294,7 +344,7 @@ def _write_blob_unlocked(
         blobs_dir,
         max_blob_bytes,
         keep_name=target.name,
-        protected=_referenced_blobs(jdir),
+        protected=referenced_blobs(jdir),
     )
     return digest
 
@@ -568,20 +618,19 @@ def detect_session_status(
                 if not handle:
                     return "interrupted"
                 ctypes.windll.kernel32.CloseHandle(handle)
-                return "active"
             except Exception:
-                return "active"
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return "interrupted"
-        except PermissionError:
-            return "active"
-        except OSError:
-            return "interrupted"
-        return "active"
+                pass
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return "interrupted"
+            except PermissionError:
+                pass
+            except OSError:
+                return "interrupted"
 
-    # Cross-host or missing local PID: classify via heartbeat staleness
+    # Cross-host, missing local PID, or secondary PID-reuse check: classify via heartbeat staleness
     last_ts_raw = entry.get("last_ts")
     if isinstance(last_ts_raw, str) and last_ts_raw.strip() and heartbeat_seconds > 0:
         try:
