@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -130,3 +131,88 @@ def test_save_plan_pause_git_drift_and_resume_reconciliation(tmp_path):
     assert res_md.returncode == 0
     assert "S-lite-1" in res_md.stdout
     assert "Finish T-01 tests" in res_md.stdout
+
+
+def test_resume_session_missing_journal_returns_error(tmp_path):
+    _init_git_repo(tmp_path)
+    res = subprocess.run(
+        [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 1
+    out = json.loads(res.stdout)
+    assert out["ok"] is False
+    assert "No journal sessions found" in out["error"]
+
+
+def test_resume_session_survives_truncated_jsonl_and_leftover_tmp(tmp_path):
+    _init_git_repo(tmp_path)
+    valid_plan = {
+        "tasks": [
+            {
+                "id": "T-01",
+                "description": "Task",
+                "files_touched": ["app.py"],
+                "verification": {"command": "pytest -q"},
+            }
+        ]
+    }
+    res_save = subprocess.run(
+        [sys.executable, str(SAVE_PLAN), "--cwd", str(tmp_path), "--session-id", "S-chaos-1"],
+        input=json.dumps(valid_plan),
+        text=True,
+        capture_output=True,
+    )
+    assert res_save.returncode == 0
+
+    jdir = tmp_path / ".yani" / "journal"
+    # Leftover partial .tmp file from an interrupted atomic write
+    (jdir / "index.json.tmp.99999").write_text("{partial", encoding="utf-8")
+    # Truncated trailing JSONL line
+    jsonl_path = jdir / "S-chaos-1.jsonl"
+    with jsonl_path.open("a", encoding="utf-8") as fh:
+        fh.write('{"schema_version": 1, "seq": 99, "event": "allow"')  # no newline / unclosed
+
+    res_resume = subprocess.run(
+        [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_resume.returncode == 0, res_resume.stdout + res_resume.stderr
+    out = json.loads(res_resume.stdout)
+    assert out["ok"] is True
+    assert out["session_id"] == "S-chaos-1"
+
+
+def test_save_plan_concurrent_writes_preserve_valid_journal(tmp_path):
+    _init_git_repo(tmp_path)
+    plan = {
+        "tasks": [
+            {
+                "id": "T-01",
+                "description": "Concurrent test",
+                "files_touched": ["x.py"],
+                "verification": {"command": "pytest -q"},
+            }
+        ]
+    }
+
+    def _run_save(idx: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SAVE_PLAN), "--cwd", str(tmp_path), "--session-id", f"S-conc-{idx}"],
+            input=json.dumps(plan),
+            text=True,
+            capture_output=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_run_save, range(4)))
+
+    for r in results:
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert json.loads(r.stdout)["ok"] is True
+
+    idx_data = json.loads((tmp_path / ".yani" / "journal" / "index.json").read_text(encoding="utf-8"))
+    for i in range(4):
+        assert f"S-conc-{i}" in idx_data["sessions"]
