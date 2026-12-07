@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from yani_engine.core.mcp_policy import compute_tool_schema_hash  # noqa: E402
+from yani_engine.core.mcp_policy import compute_tool_schema_hash
 
 HOST_CONFIGS: dict[str, Path] = {
     "root": REPO_ROOT / ".mcp.json",
@@ -57,18 +57,20 @@ async def _snapshot_stdio_server(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         args=[str(a) for a in (cfg.get("args") or [])],
         env=env,
     )
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            resp = await session.list_tools()
-            return [
-                {
-                    "name": t.name,
-                    "description": t.description or "",
-                    "inputSchema": t.inputSchema or {},
-                }
-                for t in resp.tools
-            ]
+    async with (
+        stdio_client(params) as (read_stream, write_stream),
+        ClientSession(read_stream, write_stream) as session,
+    ):
+        await session.initialize()
+        resp = await session.list_tools()
+        return [
+            {
+                "name": t.name,
+                "description": t.description or "",
+                "inputSchema": t.inputSchema or {},
+            }
+            for t in resp.tools
+        ]
 
 
 def compute_lockfile_payload(

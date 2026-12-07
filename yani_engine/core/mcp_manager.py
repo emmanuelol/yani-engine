@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 mcp_manager.py — MCP Client Lifecycle Management.
 
@@ -28,14 +29,14 @@ import asyncio
 import inspect
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mcp.client.session import ClientSession
-from mcp.client.stdio import stdio_client, StdioServerParameters
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from yani_engine.core.mcp_policy import (
     FailMode,
@@ -45,8 +46,6 @@ from yani_engine.core.mcp_policy import (
 )
 
 if TYPE_CHECKING:
-    from asyncio import AbstractEventLoop
-    from contextlib import AsyncExitStack
     from yani_engine.core.orchestrator import LLMOrchestrator
 
 
@@ -70,7 +69,7 @@ class PersistentCircuitBreaker:
             return {"failures": 0, "last_failure": 0.0}
         try:
             return json.loads(self.state_file.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001
             return {"failures": 0, "last_failure": 0.0}
 
     def _write_state(self, state: dict) -> None:
@@ -79,7 +78,7 @@ class PersistentCircuitBreaker:
             temp_file = self.state_file.with_suffix(f".tmp.{os.getpid()}")
             temp_file.write_text(json.dumps(state), encoding="utf-8")
             os.replace(temp_file, self.state_file)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     def is_open(self) -> bool:
@@ -101,7 +100,7 @@ class PersistentCircuitBreaker:
                 return False
         return False
 
-    def record_failure(self, reason: str = None) -> None:
+    def record_failure(self, reason: str | None = None) -> None:
         state = self._read_state()
         new_failures = state.get("failures", 0) + 1
         state["failures"] = new_failures
@@ -119,7 +118,7 @@ class PersistentCircuitBreaker:
                 from yani_engine.core.telemetry import record_circuit_breaker_event
 
                 record_circuit_breaker_event(self.name, "reset")
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
 
@@ -230,7 +229,7 @@ def create_mcp_wrapper(
                     record_mcp_duration(server_name, tool.name, dur, status="success")
                     raw_text = "\n".join([x.text for x in result.content if hasattr(x, "text")])
                     return guard.bound_output(server_name, tool.name, raw_text).content
-                except asyncio.TimeoutError as exc:
+                except TimeoutError as exc:
                     dur = time.time() - t0
                     if span.is_recording():
                         span.set_attribute("mcp.duration_seconds", dur)
@@ -312,7 +311,7 @@ def create_mcp_wrapper(
 
 
 async def connect_mcp(
-    orchestrator: "LLMOrchestrator",
+    orchestrator: LLMOrchestrator,
     policy_guard: McpPolicyGuard | None = None,
 ) -> None:
     """
@@ -360,7 +359,7 @@ async def connect_mcp(
                 )
                 cb.record_failure(reason=str(exc))
                 mcp_sessions.pop(server_name, None)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 print(
                     f"{server_name} listChanged refresh failed: {exc}",
                     file=sys.stderr,
@@ -427,10 +426,10 @@ async def connect_mcp(
         except subprocess.TimeoutExpired:
             print("CodeGraph init timed out (npx stalled).", file=sys.stderr)
             cg_cb.record_failure()
-        except asyncio.TimeoutError:
+        except TimeoutError:
             print("CodeGraph RPC handshake timed out.", file=sys.stderr)
             cg_cb.record_failure()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"CodeGraph MCP degraded: {e}", file=sys.stderr)
             cg_cb.record_failure()
     else:
@@ -468,10 +467,10 @@ async def connect_mcp(
         except RuntimeSchemaPinError as e:
             print(f"Context7 MCP schema pin violation: {e}", file=sys.stderr)
             c7_cb.record_failure(reason=str(e))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             print("Context7 RPC handshake timed out.", file=sys.stderr)
             c7_cb.record_failure()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"Context7 MCP degraded: {e}", file=sys.stderr)
             c7_cb.record_failure()
     else:
