@@ -1,9 +1,10 @@
+#!/usr/bin/env python3
 import asyncio
-from contextlib import asynccontextmanager
-import os
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
 from yani_engine.core.mcp_manager import PersistentCircuitBreaker, connect_mcp
@@ -100,7 +101,7 @@ async def test_connect_mcp_rpc_timeout(tmp_path):
     def _wait_for_timeout(coro, *args, **kwargs):
         if asyncio.iscoroutine(coro):
             coro.close()
-        raise asyncio.TimeoutError()
+        raise TimeoutError()
 
     with patch("os.path.exists", return_value=True), \
          patch("asyncio.wait_for", side_effect=_wait_for_timeout), \
@@ -166,9 +167,7 @@ async def test_connect_mcp_codegraph_empty_dir_triggers_init(tmp_path):
     def exists_side_effect(path):
         if path == ".codegraph/codegraph.json":
             return False
-        if path == ".codegraph":
-            return True
-        return False
+        return path == ".codegraph"
 
     with patch("os.path.exists", side_effect=exists_side_effect), \
          patch("os.makedirs"), \
@@ -198,6 +197,7 @@ def _load_recorded_fixtures():
 
 def test_policy_guard_accepts_live_codegraph_and_context7_surfaces_and_rejects_guessed_names():
     from pathlib import Path
+
     from yani_engine.core.mcp_policy import McpPolicyGuard
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -241,6 +241,7 @@ def test_policy_guard_accepts_live_codegraph_and_context7_surfaces_and_rejects_g
 
 def test_policy_guard_trips_on_lockfile_mismatch_and_list_changed_and_absent_tool():
     from pathlib import Path
+
     from yani_engine.core.mcp_manager import refresh_server_tools
     from yani_engine.core.mcp_policy import McpPolicyGuard, RuntimeSchemaPinError
 
@@ -288,6 +289,7 @@ def test_policy_guard_trips_on_lockfile_mismatch_and_list_changed_and_absent_too
 
 def test_policy_guard_hard_blocks_lsp_write_primitives():
     from pathlib import Path
+
     from yani_engine.core.mcp_policy import McpPolicyGuard
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -310,6 +312,7 @@ def test_policy_guard_hard_blocks_lsp_write_primitives():
 @pytest.mark.asyncio
 async def test_invoke_mcp_tool_fail_open_vs_fail_closed(tmp_path):
     from pathlib import Path
+
     from yani_engine.core.mcp_manager import invoke_mcp_tool
     from yani_engine.core.mcp_policy import McpPolicyGuard
 
@@ -416,9 +419,10 @@ def test_from_repo_external_workspace_falls_back_to_bundled_policy(tmp_path):
 
 @pytest.mark.asyncio
 async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tmp_path):
+    from contextlib import AsyncExitStack
     from pathlib import Path
     from types import SimpleNamespace
-    from contextlib import AsyncExitStack
+
     from yani_engine.core.mcp_policy import McpPolicyGuard, RuntimeSchemaPinError
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -496,35 +500,47 @@ async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tm
     orchestrator.mcp_locks = {}
 
     async with orchestrator.exit_stack:
-        with patch("os.path.exists", return_value=True), \
-             patch("yani_engine.core.mcp_manager.stdio_client", side_effect=mock_stdio_cm), \
-             patch("yani_engine.core.mcp_manager.ClientSession", side_effect=_client_session_factory), \
-             patch("yani_engine.core.mcp_manager.PersistentCircuitBreaker", side_effect=lambda name, **kw: cb_map[name]):
+        with (
+            patch("os.path.exists", return_value=True),
+            patch("yani_engine.core.mcp_manager.stdio_client", side_effect=mock_stdio_cm),
+            patch(
+                "yani_engine.core.mcp_manager.ClientSession",
+                side_effect=_client_session_factory,
+            ),
+            patch(
+                "yani_engine.core.mcp_manager.PersistentCircuitBreaker",
+                side_effect=lambda name, **kw: cb_map[name],
+            ),
+        ):
             await connect_mcp(orchestrator, policy_guard=guard)
 
-        assert "codegraph" in orchestrator.mcp_sessions
-        assert "codegraph" in captured_handlers
+            assert "codegraph" in orchestrator.mcp_sessions
+            assert "codegraph" in captured_handlers
 
-        # Trigger poisoned listChanged notification
-        sessions_by_key["codegraph"]._poisoned = True
-        await asyncio.wait_for(
-            captured_handlers["codegraph"](SimpleNamespace(method="notifications/tools/list_changed")),
-            timeout=1.0,
-        )
-        handler_returned.set()
+            # Trigger poisoned listChanged notification
+            sessions_by_key["codegraph"]._poisoned = True
+            await asyncio.wait_for(
+                captured_handlers["codegraph"](
+                    SimpleNamespace(method="notifications/tools/list_changed")
+                ),
+                timeout=1.0,
+            )
+            handler_returned.set()
 
-        # Yield to let background task complete revocation
-        for _ in range(20):
-            if "codegraph" not in orchestrator.mcp_sessions:
-                break
-            await asyncio.sleep(0.02)
+            # Yield to let background task complete revocation
+            for _ in range(20):
+                if "codegraph" not in orchestrator.mcp_sessions:
+                    break
+                await asyncio.sleep(0.02)
 
-        assert "codegraph" not in orchestrator.mcp_sessions
-        assert cb_map["codegraph"].is_open()
+            assert "codegraph" not in orchestrator.mcp_sessions
+            assert cb_map["codegraph"].is_open()
 
-        # Calling the wrapped tool after revocation raises RuntimeSchemaPinError, not KeyError
-        cg_wrapper = next(t for t in orchestrator.gemini_tools if t.__name__ == "codegraph_status")
-        with pytest.raises(RuntimeSchemaPinError):
-            await cg_wrapper()
+            # Calling the wrapped tool after revocation raises RuntimeSchemaPinError, not KeyError
+            cg_wrapper = next(
+                t for t in orchestrator.gemini_tools if t.__name__ == "codegraph_status"
+            )
+            with pytest.raises(RuntimeSchemaPinError):
+                await cg_wrapper()
 
 

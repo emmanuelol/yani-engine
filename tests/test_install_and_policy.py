@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 import json
 import os
 import re
@@ -20,6 +21,7 @@ def test_install_sh_exits_zero_for_non_last_flag(tmp_path):
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert (fake_home / ".gemini" / "skills" / "yani-skill" / "SKILL.md").is_file()
@@ -53,6 +55,7 @@ def test_build_claude_bundle_check_verifies_manifests_and_commands():
         [sys.executable, str(REPO_ROOT / "scripts" / "build_claude_bundle.py"), "--check"],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
     payload = json.loads(res.stdout)
@@ -69,6 +72,7 @@ def test_install_sh_dry_run_does_not_write_files(tmp_path):
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert not (fake_home / ".gemini" / "skills").exists()
