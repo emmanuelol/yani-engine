@@ -70,6 +70,7 @@ class AppConfig(BaseSettings):
     journal_enabled: bool = True
     journal_max_blob_mb: int = 50
     journal_retention_days: int = 30
+    journal_heartbeat_seconds: int = 300
 
     model_config = SettingsConfigDict(
         env_file=(os.path.expanduser("~/.gemini/config/plugins/yani-engine/.env"), ".env"),

@@ -145,6 +145,8 @@ async def test_agent_loop_and_task_executor_emit_journal_events(tmp_path):
         assert "tool_call" in etypes
         assert "checkpoint" in etypes
         assert "task_completed" in etypes
+        assert etypes.count("task_started") == 1
+        assert etypes.count("task_completed") == 1
     finally:
         os.chdir(orig)
 
@@ -184,10 +186,12 @@ async def test_resume_handler_reconciles_journal_and_is_idempotent(tmp_path):
         mock_orch = MagicMock()
         mock_orch.journal = j
         with patch("yani_engine.core.config.config.verbose", False):
-            res1 = await handle_resume(mock_orch, [])
+            # Fail-closed on git_drift without --force
+            assert await handle_resume(mock_orch, []) is None
+            res1 = await handle_resume(mock_orch, ["--force"])
             assert res1 == "execute"
             # Double resume must be idempotent (no tasks duplicated, second call sees no interrupted tasks)
-            res2 = await handle_resume(mock_orch, [])
+            res2 = await handle_resume(mock_orch, ["--force"])
             assert res2 is None
 
         tasks = await TaskRegistryState().load_tasks()

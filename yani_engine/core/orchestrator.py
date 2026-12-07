@@ -243,6 +243,7 @@ class LLMOrchestrator:
             result = await handle_resume(self, args)
             if result != "execute":
                 return
+            args = [a for a in args if a != "--force"]
             command = "execute"
 
         # Skip MCP initialization for commands that do not need structural code analysis or semantic search

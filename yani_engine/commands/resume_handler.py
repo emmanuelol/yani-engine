@@ -55,6 +55,7 @@ async def handle_resume(
     if journal is None and os.path.isdir(os.path.join(".yani", "journal")):
         journal = AsyncSessionJournal(os.getcwd())
 
+    drift: list[str] = []
     if journal is not None and os.path.isdir(os.path.join(".yani", "journal")):
         try:
             idx = await journal.read_index()
@@ -63,7 +64,10 @@ async def handle_resume(
                 latest_sid, latest_entry = max(
                     sessions.items(), key=lambda item: str(item[1].get("last_ts") or "")
                 )
-                eff_status = journal.detect_session_status(latest_entry)
+                eff_status = journal.detect_session_status(
+                    latest_entry,
+                    heartbeat_seconds=getattr(config, "journal_heartbeat_seconds", 300),
+                )
                 events = await journal.read_events(latest_sid)
                 next_scope = latest_entry.get("next_scope")
                 saved_head = latest_entry.get("git_head")
@@ -118,6 +122,23 @@ async def handle_resume(
         return None
 
     console = Console()
+    force_resume = "--force" in (args or [])
+    if drift and not force_resume:
+        if not config.verbose:
+            console.print(
+                f"[bold red]Git drift detected ({', '.join(drift)}). "
+                "Aborting headless resume; re-run with --force after confirmation.[/bold red]"
+            )
+            return None
+        confirm = Prompt.ask(
+            "Git drift detected. Resume anyway? [y/N]",
+            choices=["y", "n", "Y", "N"],
+            default="n",
+        )
+        if confirm.lower() != "y":
+            console.print("[yellow]Resume aborted due to git drift.[/yellow]")
+            return None
+
     console.print(
         f"\n[bold yellow]Found interrupted or stale tasks: {', '.join(interrupted)}[/bold yellow]"
     )
