@@ -7,6 +7,9 @@
 # Build: docker build -t yani-base:latest .
 # Used by: yani_engine/core/sandbox.py, install.sh
 
+FROM golang:1.24-bookworm AS lsp-builder
+RUN go install github.com/isaacphi/mcp-language-server@v0.1.1
+
 FROM python:3.12-slim AS base
 
 # Prevent interactive prompts during package installation
@@ -43,8 +46,11 @@ RUN curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEA
     && trivy image --download-db-only \
     && trivy image --download-java-db-only
 
-# --- Pinned Offline MCP Servers ---
-RUN npm install -g \
+# --- Pinned Offline MCP Servers & Plane-B LSP ---
+COPY --from=lsp-builder /go/bin/mcp-language-server /usr/local/bin/mcp-language-server
+ARG BASEDPYRIGHT_VERSION=1.40.2
+RUN pip install --no-cache-dir "basedpyright==${BASEDPYRIGHT_VERSION}" \
+    && npm install -g \
     @upstash/context7-mcp@4.9.7 \
     @colbymchenry/codegraph@1.6.7 \
     && npm cache clean --force

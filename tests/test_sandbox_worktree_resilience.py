@@ -65,3 +65,106 @@ async def test_worktree_branch_cleanup_on_manual_yani_deletion(mock_run, tmp_pat
         assert len(branch_del_calls) >= 1
     finally:
         os.chdir(original_cwd)
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_1hop_breakage_detected_and_bounded():
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from yani_engine.core.task_executor import run_scoped_diagnostics_sweep
+
+    called_files = []
+
+    async def _fake_call_tool(tool_name, arguments=None):
+        fp = arguments["filePath"]
+        called_files.append(fp)
+        if fp == "dep_1hop.py":
+            diags = [
+                {
+                    "file": "dep_1hop.py",
+                    "line": 12,
+                    "code": "reportArgumentType",
+                    "message": "Expected 2 args " + ("X" * 200),
+                }
+                for _ in range(15)
+            ]
+            return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(diags))])
+        return SimpleNamespace(content=[SimpleNamespace(text="[]")])
+
+    lsp_sess = MagicMock()
+    lsp_sess.call_tool = AsyncMock(side_effect=_fake_call_tool)
+    orch = SimpleNamespace(mcp_sessions={"mcp_language_server": lsp_sess})
+
+    has_err, digest = await run_scoped_diagnostics_sweep(
+        orch,
+        edited_files={"edited.py"},
+        direct_dependents={"dep_1hop.py"},
+        transitive_dependents={"dep_2hop.py"},
+        pre_sources={"edited.py": "def fn(a):\n    return a + 1\n"},
+        post_sources={"edited.py": "def fn(a):\n    return a + 2\n"},
+    )
+    assert has_err is True
+    assert len(digest) <= 1600
+    assert "dep_1hop.py:12:reportArgumentType:" in digest
+    assert called_files == ["dep_1hop.py", "edited.py"]
+    assert "dep_2hop.py" not in called_files
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_transitive_escalation_only_on_export_change():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from yani_engine.core.task_executor import run_scoped_diagnostics_sweep
+
+    called_files = []
+
+    async def _fake_call_tool(tool_name, arguments=None):
+        called_files.append(arguments["filePath"])
+        return SimpleNamespace(content=[SimpleNamespace(text="[]")])
+
+    lsp_sess = MagicMock()
+    lsp_sess.call_tool = AsyncMock(side_effect=_fake_call_tool)
+    orch = SimpleNamespace(mcp_sessions={"mcp_language_server": lsp_sess})
+
+    has_err, _ = await run_scoped_diagnostics_sweep(
+        orch,
+        edited_files={"edited.py"},
+        direct_dependents={"dep_1hop.py"},
+        transitive_dependents={"dep_2hop.py"},
+        pre_sources={"edited.py": "def fn(a):\n    return a\n"},
+        post_sources={"edited.py": "def fn(a, b):\n    return a + b\n"},
+    )
+    assert has_err is False
+    assert called_files == ["dep_1hop.py", "dep_2hop.py", "edited.py"]
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_timeout_fails_closed():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from yani_engine.core.task_executor import run_scoped_diagnostics_sweep
+
+    async def _slow_diag(*_a, **_kw):
+        await asyncio.sleep(0.2)
+        return SimpleNamespace(content=[])
+
+    lsp_sess = MagicMock()
+    lsp_sess.call_tool = AsyncMock(side_effect=_slow_diag)
+    guard = MagicMock()
+    guard.timeout_ms_for.return_value = 20  # 20ms
+    orch = SimpleNamespace(mcp_sessions={"mcp_language_server": lsp_sess}, mcp_policy_guard=guard)
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        await run_scoped_diagnostics_sweep(
+            orch,
+            edited_files={"edited.py"},
+            direct_dependents=set(),
+            transitive_dependents=set(),
+            pre_sources={"edited.py": "x = 1\n"},
+            post_sources={"edited.py": "x = 2\n"},
+        )

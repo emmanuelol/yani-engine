@@ -25,15 +25,58 @@ Token clamping:
 
 from __future__ import annotations
 
+import asyncio
 import glob
 import os
 from typing import TYPE_CHECKING
 
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
+from yani_engine.core.mcp_policy import SpanBudgetClass
+from yani_engine.core.telemetry import trace_span
 from yani_engine.core.review_ui import batch_diff_review
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
+
+
+async def warmup_plane_b(orchestrator: "LLMOrchestrator") -> dict[str, object]:
+    """Warm up CodeGraph + LSP under SpanBudgetClass.WARMUP (60000ms)."""
+    warmup_ms = 60000
+    guard = getattr(orchestrator, "mcp_policy_guard", None)
+    if guard is not None and hasattr(guard, "_span_budgets_ms"):
+        warmup_ms = int(guard._span_budgets_ms.get(SpanBudgetClass.WARMUP.value, 60000))
+    timeout_s = warmup_ms / 1000.0
+    warmed: list[str] = []
+
+    async with trace_span(
+        "plane_b.warmup",
+        {"mcp.span_budget_class": SpanBudgetClass.WARMUP.value, "mcp.timeout_ms": warmup_ms},
+    ):
+        sessions = getattr(orchestrator, "mcp_sessions", {}) or {}
+        if "codegraph" in sessions:
+            try:
+                await asyncio.wait_for(
+                    sessions["codegraph"].call_tool("codegraph_status", arguments={}),
+                    timeout=timeout_s,
+                )
+                warmed.append("codegraph")
+            except Exception:
+                pass
+        if "mcp_language_server" in sessions:
+            try:
+                await asyncio.wait_for(
+                    sessions["mcp_language_server"].call_tool("diagnostics", arguments={"filePath": "."}),
+                    timeout=timeout_s,
+                )
+                warmed.append("mcp_language_server")
+            except Exception:
+                pass
+
+    return {
+        "warmed": warmed,
+        "span_budget_class": SpanBudgetClass.WARMUP.value,
+        "timeout_ms": warmup_ms,
+    }
 
 
 async def handle_start(orchestrator: "LLMOrchestrator", args: list) -> None:
@@ -51,6 +94,7 @@ async def handle_start(orchestrator: "LLMOrchestrator", args: list) -> None:
         return
 
     print("Bootstrapping native memory.md state machine...")
+    await warmup_plane_b(orchestrator)
     template_path = os.path.join(orchestrator.plugin_root, "templates", "memory-template.md")
 
     try:

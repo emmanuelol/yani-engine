@@ -108,3 +108,81 @@ async def test_pydantic_tool_bouncers_rejection(tmp_path):
     assert "State mutation rejected: Invalid arguments" in res_batch_missing_title
     assert "missing" in res_batch_missing_title
 
+
+@pytest.mark.asyncio
+async def test_consensus_blast_radius_dedup_blocking_and_fail_closed(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from yani_engine.core.planner import SymbolRef, WavePlanner
+    from yani_engine.core.types import DependencyGraphError
+
+    src = tmp_path / "app" / "svc.py"
+    src.parent.mkdir(parents=True)
+    src.write_text(
+        "class Service:\n"
+        "    def run(self):\n"
+        "        return 1\n",
+        encoding="utf-8",
+    )
+
+    cg_sess = AsyncMock()
+    cg_sess.call_tool.return_value = SimpleNamespace(
+        content=[
+            SimpleNamespace(
+                text=json.dumps(
+                    [
+                        {"path": "app/svc.py", "qualname": "Service.run"},
+                        {"path": "app/extra.py", "qualname": "helper"},
+                    ]
+                )
+            )
+        ]
+    )
+    lsp_sess = AsyncMock()
+    lsp_sess.call_tool.return_value = SimpleNamespace(
+        content=[
+            SimpleNamespace(
+                text=json.dumps(
+                    [
+                        {"path": "app/svc.py", "line": 3},  # resolves to Service.run -> dedups!
+                        {"path": "app/lsp_only.py", "line": 1},
+                    ]
+                )
+            )
+        ]
+    )
+
+    planner = WavePlanner(mcp_sessions={"codegraph": cg_sess, "mcp_language_server": lsp_sess})
+    radius = await planner.compute_consensus_blast_radius(
+        "Service.run", "app/svc.py", line=2, repo_root=tmp_path
+    )
+    assert SymbolRef("app/svc.py", "Service.run") in radius.union_symbols
+    assert len(radius.union_symbols) == 3  # 2 AST + 2 LSP with 1 shared -> 3
+    assert radius.disagreement_count == 2  # {extra} ^ {lsp_only}
+    assert radius.blocked is False
+
+    # > 20 symbols triggers blocked=True
+    many = [{"path": f"m_{i}.py", "qualname": "fn"} for i in range(21)]
+    cg_sess.call_tool.return_value = SimpleNamespace(
+        content=[SimpleNamespace(text=json.dumps(many))]
+    )
+    radius_big = await planner.compute_consensus_blast_radius(
+        "Service.run", "app/svc.py", line=2, max_union_symbols=20, repo_root=tmp_path
+    )
+    assert radius_big.blocked is True
+
+    # Policy-disabled LSP allows AST-only degradation
+    planner_no_lsp = WavePlanner(mcp_sessions={"codegraph": cg_sess})
+    radius_deg = await planner_no_lsp.compute_consensus_blast_radius(
+        "Service.run", "app/svc.py", lsp_enabled=False, repo_root=tmp_path
+    )
+    assert radius_deg.degraded_ast_only is True
+
+    # Runtime LSP missing/failure when lsp_enabled=True fails closed
+    with pytest.raises(DependencyGraphError):
+        await planner_no_lsp.compute_consensus_blast_radius(
+            "Service.run", "app/svc.py", lsp_enabled=True, repo_root=tmp_path
+        )
+

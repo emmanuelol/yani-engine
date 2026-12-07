@@ -25,14 +25,17 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import datetime
 import hashlib
+import json
 import os
 import re
 import socket
 import subprocess
 import sys
+from typing import TYPE_CHECKING, Any
 import uuid
 from typing import TYPE_CHECKING
 
@@ -51,6 +54,128 @@ from yani_engine.core.types import BudgetExhaustedException
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
+
+
+def extract_exported_signatures(source_text: str) -> dict[str, tuple[str, ...]]:
+    """Extract top-level non-private Python function/class signatures."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return {}
+    sigs: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+            args = tuple(a.arg for a in node.args.args)
+            ret = ast.unparse(node.returns) if node.returns is not None else ""
+            sigs[node.name] = (*args, f"->{ret}")
+        elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            methods = tuple(
+                n.name
+                for n in node.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("_")
+            )
+            sigs[node.name] = methods
+    return sigs
+
+
+def compute_export_changed(pre_sources: dict[str, str], post_sources: dict[str, str]) -> bool:
+    """Return True iff any edited file's exported AST signatures changed."""
+    for path in set(pre_sources) | set(post_sources):
+        if extract_exported_signatures(pre_sources.get(path, "")) != extract_exported_signatures(
+            post_sources.get(path, "")
+        ):
+            return True
+    return False
+
+
+def build_diagnostics_scope(
+    edited_files: set[str],
+    direct_dependents: set[str],
+    transitive_dependents: set[str],
+    *,
+    export_changed: bool,
+) -> list[str]:
+    """Scope diagnostics to edited + 1-hop dependents, escalating only on export_changed."""
+    scope = set(edited_files) | set(direct_dependents)
+    if export_changed:
+        scope |= set(transitive_dependents)
+    return sorted(scope)
+
+
+def format_diagnostics_digest(diagnostics: list[dict[str, Any]], *, max_chars: int = 1600) -> str:
+    """Format diagnostics as file:line:code:message strictly <= max_chars."""
+    lines: list[str] = []
+    for d in diagnostics:
+        file_p = str(d.get("file") or d.get("path") or "<unknown>")
+        line_no = int(d.get("line", 1))
+        code = str(d.get("code") or "LSP")
+        msg = str(d.get("message") or "").replace("\n", " ").strip()
+        lines.append(f"{file_p}:{line_no}:{code}:{msg}")
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    return joined[: max(max_chars - 3, 0)] + "..."
+
+
+async def run_scoped_diagnostics_sweep(
+    orchestrator: Any,
+    *,
+    edited_files: set[str],
+    direct_dependents: set[str],
+    transitive_dependents: set[str],
+    pre_sources: dict[str, str],
+    post_sources: dict[str, str],
+    lsp_enabled: bool = True,
+) -> tuple[bool, str]:
+    """Run scoped post-edit LSP diagnostics under SpanBudgetClass.DIAGNOSTICS_SWEEP (30000ms)."""
+    export_changed = compute_export_changed(pre_sources, post_sources)
+    scope = build_diagnostics_scope(
+        edited_files,
+        direct_dependents,
+        transitive_dependents,
+        export_changed=export_changed,
+    )
+    if not lsp_enabled or not scope:
+        return False, ""
+
+    sessions = getattr(orchestrator, "mcp_sessions", {}) or {}
+    if "mcp_language_server" not in sessions:
+        raise RuntimeError("LSP diagnostics session unavailable (fail-closed)")
+
+    guard = getattr(orchestrator, "mcp_policy_guard", None)
+    timeout_s = 30.0
+    if guard is not None and hasattr(guard, "timeout_ms_for"):
+        timeout_s = max(float(guard.timeout_ms_for("mcp_language_server")) / 1000.0, 0.01)
+
+    session = sessions["mcp_language_server"]
+    all_diags: list[dict[str, Any]] = []
+    for file_path in scope:
+        try:
+            res = await asyncio.wait_for(
+                session.call_tool("diagnostics", arguments={"filePath": file_path}),
+                timeout=timeout_s,
+            )
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"LSP diagnostics sweep timed out after {timeout_s:.1f}s on {file_path}"
+            ) from exc
+
+        raw_text = "\n".join(x.text for x in getattr(res, "content", []) if hasattr(x, "text"))
+        if not raw_text.strip():
+            continue
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            continue
+        items = parsed if isinstance(parsed, list) else parsed.get("diagnostics", [])
+        for item in items or []:
+            if isinstance(item, dict):
+                item.setdefault("file", file_path)
+                all_diags.append(item)
+
+    if not all_diags:
+        return False, ""
+    return True, format_diagnostics_digest(all_diags, max_chars=1600)
 
 
 class TaskExecutor:
@@ -338,6 +463,19 @@ Mandatory rules:
                     session_id=session_id,
                 )
                 o.budget_manager.check_and_harvest()
+
+                if "mcp_language_server" in (getattr(o, "mcp_sessions", {}) or {}):
+                    has_diag_err, diag_digest = await run_scoped_diagnostics_sweep(
+                        o,
+                        edited_files=set(target_files) if "target_files" in locals() else set(),
+                        direct_dependents=set(),
+                        transitive_dependents=set(),
+                        pre_sources={},
+                        post_sources={},
+                        lsp_enabled=True,
+                    )
+                    if has_diag_err:
+                        raise RuntimeError(f"Post-edit LSP diagnostics failed:\n{diag_digest}")
 
                 # Sweep ephemeral artifacts leaked by the sandbox (non-blocking)
                 try:

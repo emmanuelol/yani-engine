@@ -39,6 +39,8 @@ _TOKEN_COUNTER = None
 _LLM_LATENCY_HISTOGRAM = None
 _MCP_DURATION_HISTOGRAM = None
 _CIRCUIT_BREAKER_COUNTER = None
+_CONSENSUS_DISAGREEMENT_COUNTER = None
+_CONSENSUS_DISAGREEMENT_TOTAL = 0
 
 
 def bind_journal_session(journal: Optional[Any], session_id: Optional[str]) -> None:
@@ -172,6 +174,12 @@ def init_telemetry(
         unit="events",
         description="Total count of circuit breaker status transitions",
     )
+    global _CONSENSUS_DISAGREEMENT_COUNTER
+    _CONSENSUS_DISAGREEMENT_COUNTER = meter.create_counter(
+        name="yani.consensus_disagreement_total",
+        unit="1",
+        description="Symmetric difference count between AST and LSP blast-radius symbol sets",
+    )
 
     _IS_INITIALIZED = True
     get_logger().info("OpenTelemetry initialized", service_name=service_name, endpoint=otlp_endpoint)
@@ -280,3 +288,17 @@ def record_circuit_breaker_event(server: str, event_type: str, reason: Optional[
         if reason:
             attrs["reason"] = str(reason)[:100]
         _CIRCUIT_BREAKER_COUNTER.add(1, attrs)
+
+
+def record_consensus_disagreement(count: int) -> int:
+    """Increment yani.consensus_disagreement_total by |AST ^ LSP|."""
+    global _CONSENSUS_DISAGREEMENT_TOTAL
+    if count > 0:
+        _CONSENSUS_DISAGREEMENT_TOTAL += count
+        if _CONSENSUS_DISAGREEMENT_COUNTER is not None:
+            _CONSENSUS_DISAGREEMENT_COUNTER.add(count)
+    return _CONSENSUS_DISAGREEMENT_TOTAL
+
+
+def get_consensus_disagreement_total() -> int:
+    return _CONSENSUS_DISAGREEMENT_TOTAL
