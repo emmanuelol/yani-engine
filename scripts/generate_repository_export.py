@@ -1,4 +1,4 @@
-import os
+import argparse
 import math
 from pathlib import Path
 from datetime import datetime
@@ -8,10 +8,25 @@ MAX_FILES = 10
 IDEAL_MAX_FILE_SIZE = 500 * 1024  # 500 KB target size before splitting
 
 ALLOWED_EXTENSIONS = {
-    '.py', '.sh', '.md', '.yml', '.yaml', '.txt', '.ini', '.json', '.csv',
+    '.py', '.sh', '.md', '.yml', '.yaml', '.txt', '.ini', '.json', '.csv', '.toml',
     'Dockerfile', 'Makefile', 'requirements.txt', 'crontab.txt', '.js', '.ts', 
     '.tsx', '.jsx', '.html', '.css', '.rs', '.go', '.java', '.cpp', '.h', '.c'
 }
+
+LITE_AUDIT_PATHS = [
+    "skills/yani-skill",
+    "claude-plugin/hooks/hooks.json",
+    "hooks",
+    "commands",
+    "docs/adrs",
+    "scripts/build_claude_bundle.py",
+    "tests/test_hook_bridge.py",
+    "tests/test_journal_stdlib.py",
+    "tests/test_journal_resilience.py",
+    "tests/test_lite_session_helpers.py",
+    "tests/test_diff_audit.py",
+    "tests/test_adr_contracts.py",
+]
 
 EXCLUDE_DIRS = {
     '.git', '.pytest_cache', '__pycache__', 'venv', 'env', '.venv',
@@ -81,65 +96,82 @@ def generate_tree(root_dir: Path, prefix: str = "") -> list[str]:
             
     return tree
 
-def generate_repository_export():
+def collect_target_files(root: Path, scope_paths: list[str] | None = None) -> list[Path]:
+    """Collect eligible text files across the full repo or explicit scoped paths."""
+    if not scope_paths:
+        return [p for p in sorted(root.rglob('*')) if p.is_file() and is_text_file(p)]
+
+    selected: set[Path] = set()
+    for raw in scope_paths:
+        target = root / raw
+        if not target.exists():
+            continue
+        if target.is_file():
+            if is_text_file(target):
+                selected.add(target)
+        elif target.is_dir():
+            for p in sorted(target.rglob('*')):
+                if p.is_file() and is_text_file(p):
+                    selected.add(p)
+    return sorted(selected)
+
+
+def generate_repository_export(
+    scope_paths: list[str] | None = None,
+    output_path: str | None = None,
+    prefix_suffix: str = "",
+):
     root = Path('.')
     repo_name = get_repo_name()
-    
-    # --- NEW: Cleanup previous exports ---
-    print("Checking for previous exports...")
-    cleanup_count = 0
-    # Look for files matching the output pattern in the root directory
-    for old_export in root.glob(f"{repo_name}_part_*.txt"):
-        try:
-            old_export.unlink()
-            cleanup_count += 1
-        except Exception as e:
-            print(f"Warning: Could not delete old export '{old_export.name}': {e}")
-            
-    if cleanup_count > 0:
-        print(f"-> Removed {cleanup_count} previous export file(s) to avoid duplication.")
-    # ------------------------------------
+    file_prefix = f"{repo_name}{prefix_suffix}"
+
+    if not output_path:
+        print("Checking for previous exports...")
+        cleanup_count = 0
+        for old_export in root.glob(f"{file_prefix}_part_*.txt"):
+            try:
+                old_export.unlink()
+                cleanup_count += 1
+            except Exception as e:
+                print(f"Warning: Could not delete old export '{old_export.name}': {e}")
+        if cleanup_count > 0:
+            print(f"-> Removed {cleanup_count} previous export file(s) to avoid duplication.")
 
     print(f"\nScanning repository: {repo_name}...")
-    
-    # 1. Gather all files and calculate total size
-    all_files = []
-    total_size = 0
-    
-    for path in sorted(root.rglob('*')):
-        if path.is_file() and is_text_file(path):
-            all_files.append(path)
-            total_size += path.stat().st_size
-            
+
+    all_files = collect_target_files(root, scope_paths)
+    total_size = sum(p.stat().st_size for p in all_files)
+
     if not all_files:
         print("No eligible files found to export.")
         return
 
-    # 2. Determine target size and expected number of parts
-    if total_size <= IDEAL_MAX_FILE_SIZE:
+    if output_path or prefix_suffix or total_size <= IDEAL_MAX_FILE_SIZE:
         expected_parts = 1
-        target_size_per_file = total_size + 1024 # No splitting required
+        target_size_per_file = total_size + 1024
     else:
-        # Calculate how many parts we'd need given the ideal size
         calculated_parts = math.ceil(total_size / IDEAL_MAX_FILE_SIZE)
         expected_parts = min(calculated_parts, MAX_FILES)
-        # Recalculate target size to force it into the expected parts constraint
         target_size_per_file = math.ceil(total_size / expected_parts)
-    
-    # State variables
+
     file_index = 1
     current_out_file = None
     current_out_size = 0
     file_count = 0
-    
+
     def open_next_file():
         nonlocal file_index, current_out_file, current_out_size
         if current_out_file:
             current_out_file.close()
-            
-        filename = f"{repo_name}_part_{file_index}_of_{expected_parts}.txt"
+
+        if output_path:
+            out_target = Path(output_path)
+            out_target.parent.mkdir(parents=True, exist_ok=True)
+            filename = str(out_target)
+        else:
+            filename = f"{file_prefix}_part_{file_index}_of_{expected_parts}.txt"
         print(f"\n-> Opening {filename}...")
-        
+
         current_out_file = open(filename, 'w', encoding='utf-8')
         
         # Inject LLM-specific System Instructions
@@ -169,7 +201,11 @@ def generate_repository_export():
     
     # Write directory tree to the first file only
     print("Generating directory tree...")
-    tree_content = "## Directory Structure\n\n```text\n.\n" + "\n".join(generate_tree(root)) + "\n```\n\n"
+    if scope_paths:
+        tree_lines = [str(p.relative_to('.')) for p in all_files]
+        tree_content = "## Directory Structure\n\n```text\n" + "\n".join(tree_lines) + "\n```\n\n"
+    else:
+        tree_content = "## Directory Structure\n\n```text\n.\n" + "\n".join(generate_tree(root)) + "\n```\n\n"
     out_f.write(tree_content)
     current_out_size += len(tree_content)
     
@@ -211,5 +247,28 @@ def generate_repository_export():
     print(f"\nDone! Exported {file_count} files across {file_index} text file(s).")
     print(f"Prefix used: {repo_name}")
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Export repository text files for LLM code audit")
+    parser.add_argument(
+        "--lite-audit",
+        action="store_true",
+        help="Export only yani-lite scripts, hooks, commands, ADRs, bundle builder, and lite tests",
+    )
+    parser.add_argument(
+        "--paths",
+        nargs="+",
+        help="Explicit relative files or directories to include in export",
+    )
+    parser.add_argument(
+        "--output",
+        help="Write single-file export to an explicit output path",
+    )
+    args = parser.parse_args()
+
+    scope = LITE_AUDIT_PATHS if args.lite_audit else args.paths
+    suffix = "_lite_audit" if args.lite_audit else ""
+    generate_repository_export(scope_paths=scope, output_path=args.output, prefix_suffix=suffix)
+
+
 if __name__ == "__main__":
-    generate_repository_export()
+    main()
