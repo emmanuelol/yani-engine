@@ -12,7 +12,8 @@ __pycache__
 .pytest_cache
 .ruff_cache
 node_modules
-yani-engine_part_*.txt
+*.gif
+*_part_*_of_*.txt
 install.log
 memory.md.lock
 test.lock
