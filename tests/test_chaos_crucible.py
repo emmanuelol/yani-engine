@@ -94,9 +94,10 @@ async def test_unattended_orphan_recovery_deadlock(mock_confirm, setup_test_env)
 
 # 3. test_native_qa_intercept_syntax_error()
 @pytest.mark.asyncio
+@patch("yani_engine.commands.audit_handler.run_pre_diff_plane_c_gate", return_value=(False, '{"ok":true}'))
 @patch("yani_engine.core.mcp_manager.connect_mcp", new_callable=AsyncMock)
 @patch("yani_engine.commands.audit_handler.subprocess.run")
-async def test_native_qa_intercept_syntax_error(mock_subprocess_run, mock_connect_mcp, setup_test_env):
+async def test_native_qa_intercept_syntax_error(mock_subprocess_run, mock_connect_mcp, _mock_plane_c, setup_test_env):
     """Asserts that the native audit loop intercepts syntax errors and blocks execution."""
     
     # Mock subprocess.run for uvx ruff check
