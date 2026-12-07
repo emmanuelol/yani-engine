@@ -389,6 +389,8 @@ def _rebuild_index_unlocked(jdir: Path) -> dict[str, Any]:
     index = _empty_index()
     for p in sorted(jdir.glob("*.jsonl")):
         sid = p.stem
+        if sid.startswith("S-hook-"):
+            continue
         events = _read_events_unlocked(p)
         if not events:
             continue
@@ -421,11 +423,11 @@ def _rebuild_index_unlocked(jdir: Path) -> dict[str, Any]:
                 entry["last_phase"] = d["phase"]
             if etype == "pause":
                 entry["status"] = "paused"
-            elif etype in ("session_completed", "completed", "task_completed"):
+            elif etype in ("session_completed", "completed"):
                 entry["status"] = "completed"
             elif etype in ("interrupted", "session_interrupted", "task_failed"):
                 entry["status"] = "interrupted"
-            elif etype == "session_start":
+            elif etype in ("session_start", "plan_created", "task_started"):
                 entry["status"] = "active"
         index["sessions"][sid] = entry
 
@@ -488,6 +490,17 @@ def detect_session_status(entry: dict[str, Any]) -> str:
     pid = entry.get("pid")
     hostname = entry.get("hostname")
     if hostname and hostname == socket.gethostname() and isinstance(pid, int) and pid > 0:
+        if os.name == "nt":  # pragma: no cover - Windows safe PID probe
+            try:
+                import ctypes
+
+                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    return "interrupted"
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return "active"
+            except Exception:
+                return "active"
         try:
             os.kill(pid, 0)
         except ProcessLookupError:

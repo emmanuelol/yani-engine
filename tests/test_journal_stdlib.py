@@ -155,3 +155,22 @@ def test_concurrent_16_processes_no_lost_seq(tmp_path):
     assert [e["seq"] for e in events] == list(range(1, 17))
     idx = journal.read_index(tmp_path)
     assert idx["sessions"]["S-conc"]["last_seq"] == 16
+
+
+def test_rebuild_index_keeps_session_active_after_task_completed_and_ignores_s_hook(tmp_path):
+    import journal  # type: ignore
+
+    journal.append_event(tmp_path, "S-multi-1", "session_start", {"host": "claude", "mode": "engine"})
+    journal.append_event(tmp_path, "S-multi-1", "task_started", {"task_id": "T-001"})
+    journal.append_event(tmp_path, "S-multi-1", "task_completed", {"task_id": "T-001"})
+    journal.append_event(tmp_path, "S-hook-ws", "hook_decision", {"decision": "allow"})
+
+    idx = journal.rebuild_index(tmp_path)
+    assert "S-multi-1" in idx["sessions"]
+    assert idx["sessions"]["S-multi-1"]["status"] == "active"
+    assert "S-hook-ws" not in idx["sessions"]
+
+    # Session-level completion still marks completed
+    journal.append_event(tmp_path, "S-multi-1", "session_completed", {})
+    idx2 = journal.rebuild_index(tmp_path)
+    assert idx2["sessions"]["S-multi-1"]["status"] == "completed"
