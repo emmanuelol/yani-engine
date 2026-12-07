@@ -141,19 +141,41 @@ async def batch_diff_review(
         with open(tmp_path, "r") as f:
             new_text = f.read()
 
-        diff = list(
-            difflib.unified_diff(
-                original_text.splitlines(keepends=True),
-                new_text.splitlines(keepends=True),
-                fromfile=f"a/{actual_filename}",
-                tofile=f"b/{actual_filename}",
+        rendered_difft = False
+        difft_bin = shutil.which("difft")
+        if difft_bin:
+            left_path = rollback_path if (rollback_path and os.path.exists(rollback_path)) else os.devnull
+            try:
+                res = subprocess.run(
+                    [difft_bin, "--color=always", left_path, tmp_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    from rich.text import Text
+
+                    console_diff.print(f"\n[bold cyan]Diff for {actual_filename}:[/bold cyan]")
+                    console_diff.print(Text.from_ansi(res.stdout))
+                    rendered_difft = True
+            except Exception:
+                rendered_difft = False
+
+        if not rendered_difft:
+            diff = list(
+                difflib.unified_diff(
+                    original_text.splitlines(keepends=True),
+                    new_text.splitlines(keepends=True),
+                    fromfile=f"a/{actual_filename}",
+                    tofile=f"b/{actual_filename}",
+                )
             )
-        )
-        if diff:
-            diff_text = "".join(diff)
-            syntax = Syntax(diff_text, "diff", theme="monokai")
-            console_diff.print(f"\n[bold cyan]Diff for {actual_filename}:[/bold cyan]")
-            console_diff.print(syntax)
+            if diff:
+                diff_text = "".join(diff)
+                syntax = Syntax(diff_text, "diff", theme="monokai")
+                console_diff.print(f"\n[bold cyan]Diff for {actual_filename}:[/bold cyan]")
+                console_diff.print(syntax)
 
     # ------------------------------------------------------------------ #
     # Phase C: User approval prompt                                        #

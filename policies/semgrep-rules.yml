@@ -1,0 +1,56 @@
+# Vendored Offline SAST Ruleset for yani-engine Plane-C Gate
+# Upstream Pack: semgrep-rules (python.lang.security + javascript.lang.security baseline)
+# Pinned Version: 2026.12.07-offline-baseline (Semgrep CLI 1.188.0)
+# Retrieved: 2026-12-07
+# Zero registry references; safe for --network=none --metrics=off execution.
+
+rules:
+  - id: yani-python-subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: "Avoid subprocess calls with shell=True; pass argument list instead."
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.run(..., shell=True, ...)
+          - pattern: subprocess.Popen(..., shell=True, ...)
+          - pattern: subprocess.call(..., shell=True, ...)
+
+  - id: yani-python-os-system
+    languages: [python]
+    severity: ERROR
+    message: "Avoid os.system(); use subprocess.run with explicit argument list."
+    pattern: os.system(...)
+
+  - id: yani-python-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: "Avoid dynamic eval() / exec() on potentially untrusted strings."
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: yani-python-insecure-pickle
+    languages: [python]
+    severity: WARNING
+    message: "Avoid pickle.loads() on untrusted data; prefer JSON."
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+
+  - id: yani-python-yaml-unsafe-load
+    languages: [python]
+    severity: ERROR
+    message: "Use yaml.safe_load() instead of yaml.load() without SafeLoader."
+    patterns:
+      - pattern: yaml.load($DATA)
+      - pattern-not: yaml.load($DATA, Loader=yaml.SafeLoader)
+      - pattern-not: yaml.load($DATA, Loader=yaml.CSafeLoader)
+
+  - id: yani-js-eval-and-exec
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Avoid eval(), new Function(), or child_process.exec() with dynamic strings."
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+      - pattern: child_process.exec(...)

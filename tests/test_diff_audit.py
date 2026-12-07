@@ -89,3 +89,144 @@ def test_diff_audit_ignores_untracked_bootstrap_artifacts_and_quotepath(tmp_path
     out = json.loads(res.stdout)
     assert out["valid"] is True
     assert out["actual"] == ["café.py"]
+
+
+# --- Plane-C _gate_core.py harness, scanner, and 4-state matrix tests ---
+
+
+def test_gate_core_shrink_ladder_bounds_500_findings_to_1200_chars():
+    from yani_engine.core import _gate_core as gc
+
+    synthetic = [
+        {"path": f"src/mod_{i}.py", "line": i, "msg": "X" * 80}
+        for i in range(500)
+    ]
+    results = [
+        gc.GateResult(
+            gate="semgrep",
+            status="failed",
+            blocking=True,
+            findings=synthetic,
+            finding_count=500,
+            note="500 findings " + ("N" * 200),
+            artifact_ref="/tmp/" + ("a" * 200) + ".json",
+        ),
+        gc.GateResult(gate="gitleaks", status="passed", blocking=False),
+        gc.GateResult(gate="trivy", status="passed", blocking=False),
+    ]
+    out = gc.format_bounded_digest(results)
+    assert len(out) <= gc.MAX_STDOUT_CHARS == 1200
+    parsed = json.loads(out)
+    assert parsed["blocking"] is True
+    assert parsed["ok"] is False
+
+
+def test_gate_core_timeout_and_bad_json_fail_closed(tmp_path, monkeypatch):
+    from yani_engine.core import _gate_core as gc
+
+    monkeypatch.setattr(gc.shutil, "which", lambda _b: "/usr/bin/fake")
+    monkeypatch.setattr(
+        gc.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd="semgrep", timeout=1.0)),
+    )
+    res_to = gc.run_semgrep(tmp_path, files=["a.py"])
+    assert res_to.status == "failed"
+    assert res_to.blocking is True
+    assert "timeout" in res_to.note
+
+    class _BadProc:
+        returncode = 0
+        stdout = "{not-valid-json"
+        stderr = ""
+
+    monkeypatch.setattr(gc.subprocess, "run", lambda *a, **k: _BadProc())
+    res_json = gc.run_semgrep(tmp_path, files=["a.py"])
+    assert res_json.status == "failed"
+    assert res_json.blocking is True
+    assert "invalid scanner JSON" in res_json.note
+
+
+def test_gate_core_import_guard_fail_closed_when_tomllib_missing(tmp_path, monkeypatch):
+    from yani_engine.core import _gate_core as gc
+
+    monkeypatch.setattr(gc, "tomllib", None)
+    res = gc.run_gitleaks(tmp_path)
+    assert res.status == "failed"
+    assert res.blocking is True
+    assert res.note == "python>=3.11 required"
+
+
+def test_gate_core_gitleaks_redact_and_exclude_offline(tmp_path):
+    from yani_engine.core import _gate_core as gc
+
+    _init_git_repo(tmp_path, branch="dev")
+    fake_secret = "AIza" + "SyDummySecretValueForTesting1234567"
+    (tmp_path / "leak.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
+    subprocess.run(["git", "add", "leak.py"], cwd=tmp_path, check=True, capture_output=True)
+
+    # Also add a shadow worktree inside .yani/ that must be excluded
+    shadow = tmp_path / ".yani" / "shadow_1"
+    shadow.mkdir(parents=True)
+    (shadow / "dup_leak.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
+
+    res = gc.run_gitleaks(tmp_path, mode="git")
+    assert res.status == "failed"
+    assert res.blocking is True
+    assert res.finding_count >= 1
+    assert res.artifact_ref is not None
+    artifact_text = Path(res.artifact_ref).read_text(encoding="utf-8")
+    assert fake_secret not in artifact_text
+
+
+def test_gate_core_semgrep_and_trivy_exclude_and_offline(tmp_path):
+    from yani_engine.core import _gate_core as gc
+
+    _init_git_repo(tmp_path, branch="dev")
+    (tmp_path / "bad.py").write_text("import subprocess\nsubprocess.run('ls', shell=True)\n", encoding="utf-8")
+    shadow = tmp_path / ".yani" / "shadow_1"
+    shadow.mkdir(parents=True)
+    (shadow / "bad.py").write_text("import subprocess\nsubprocess.run('ls', shell=True)\n", encoding="utf-8")
+
+    res_sg = gc.run_semgrep(tmp_path)
+    assert res_sg.status == "failed"
+    assert res_sg.blocking is True
+    assert res_sg.finding_count == 1  # shadow_1 excluded!
+
+    res_tv = gc.run_trivy(tmp_path)
+    assert res_tv.status == "passed"
+    assert res_tv.blocking is False
+
+
+def test_gate_core_four_state_matrix_and_missing_tool_policy(tmp_path, monkeypatch):
+    from yani_engine.core import _gate_core as gc
+
+    (tmp_path / "policies").mkdir()
+    for block_missing in (True, False):
+        (tmp_path / "policies" / "yani-safety.toml").write_text(
+            f"""
+schema_version = "2.0"
+
+[gate_policy]
+scan_exclude_dirs = [".yani", ".git"]
+
+[gate_policy.gates.gitleaks]
+enabled = true
+fail_mode = "fail_closed"
+block_on_missing_tool = {str(block_missing).lower()}
+
+[gate_policy.gates.semgrep]
+enabled = false
+fail_mode = "fail_closed"
+block_on_missing_tool = true
+""".lstrip(),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(gc.shutil, "which", lambda _b: None)
+        res_missing = gc.run_gitleaks(tmp_path)
+        assert res_missing.status == "skipped_missing_tool"
+        assert res_missing.blocking is block_missing
+
+        res_disabled = gc.run_semgrep(tmp_path, files=["a.py"])
+        assert res_disabled.status == "skipped_policy"
+        assert res_disabled.blocking is False

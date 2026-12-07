@@ -56,3 +56,28 @@ def test_ci_workflow_runs_explicit_parity_gate():
     assert "scripts/check_deps_parity.py" in ci_text
     assert "scripts/build_claude_bundle.py --check" in ci_text
     assert "-k parity" in ci_text
+
+
+def test_gate_core_sha256_parity_and_stdlib_only_ast():
+    import ast
+    import hashlib
+
+    engine_core = REPO_ROOT / "yani_engine" / "core" / "_gate_core.py"
+    lite_core = REPO_ROOT / "skills" / "yani-skill" / "scripts" / "_gate_core.py"
+    assert engine_core.is_file() and lite_core.is_file()
+
+    h_engine = hashlib.sha256(engine_core.read_bytes()).hexdigest()
+    h_lite = hashlib.sha256(lite_core.read_bytes()).hexdigest()
+    assert h_engine == h_lite, f"_gate_core.py SHA-256 mismatch: {h_engine} != {h_lite}"
+
+    tree = ast.parse(engine_core.read_text(encoding="utf-8"))
+    imported_roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_roots.add(node.module.split(".")[0])
+
+    non_stdlib = sorted(imported_roots - sys.stdlib_module_names)
+    assert not non_stdlib, f"_gate_core.py must use stdlib only, found: {non_stdlib}"

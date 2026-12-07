@@ -10,9 +10,22 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 COCHANGE = HERE / "cochange.py"
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import _gate_core  # noqa: E402
 
 
 def main() -> int:
+    if "--plane-c" in sys.argv[1:]:
+        files_arg = [a for a in sys.argv[1:] if a != "--plane-c" and not a.startswith("-")]
+        results = _gate_core.run_plane_c_gates(
+            pathlib.Path.cwd(),
+            files=files_arg or None,
+        )
+        print(_gate_core.format_bounded_digest(results))
+        return 2 if any(r.blocking for r in results) else 0
+
     if len(sys.argv) < 2:
         print(json.dumps({"ok": False, "error": "falta archivo objetivo"}))
         return 1

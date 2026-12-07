@@ -24,7 +24,10 @@ import re
 import shlex
 import asyncio
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from yani_engine.core._gate_core import format_bounded_digest, run_plane_c_gates
 
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
@@ -39,6 +42,18 @@ from yani_engine.core.types import BudgetExhaustedException
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
+
+
+def run_pre_diff_plane_c_gate(
+    repo_root: Path | None = None,
+    *,
+    files: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Run Plane-C gates before Diff-Gate; returns (blocked, bounded_digest_json)."""
+    root = repo_root or Path.cwd()
+    results = run_plane_c_gates(root, files=files)
+    blocked = any(r.blocking for r in results)
+    return blocked, format_bounded_digest(results)
 
 
 async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
@@ -69,6 +84,11 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
 
     if not review_tasks:
         console.print("[green]No tasks currently awaiting review.[/green]")
+        return
+
+    blocked, plane_c_digest = run_pre_diff_plane_c_gate(Path.cwd())
+    if blocked:
+        console.print(f"[red]Plane-C gate blocked Diff-Gate:[/red] {plane_c_digest}")
         return
 
 
