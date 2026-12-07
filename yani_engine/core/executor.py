@@ -83,7 +83,11 @@ class WaveExecutor:
                 f"Found {len(existing_tmps)} unreviewed files from a previous run. "
                 "Starting review..."
             )
-            await batch_diff_review(list(existing_tmps))
+            await batch_diff_review(
+                list(existing_tmps),
+                journal=getattr(orch, "journal", None),
+                session_id=getattr(orch, "active_session_id", None),
+            )
 
         # ----------------------------------------------------------------
         # Read max_parallel_tasks from memory.md Config
@@ -150,7 +154,11 @@ class WaveExecutor:
             after_tmps = set(glob.glob(".yani/tmp/*.tmp"))
             wave_tmps = list(after_tmps - before_tmps)
             if wave_tmps:
-                await batch_diff_review(wave_tmps)
+                await batch_diff_review(
+                    wave_tmps,
+                    journal=getattr(orch, "journal", None),
+                    session_id=getattr(orch, "active_session_id", None),
+                )
 
     # ------------------------------------------------------------------
     # Internal: run a single wave under a Rich progress bar

@@ -33,7 +33,12 @@ from yani_engine.core.state import (
 )
 
 
-async def batch_diff_review(wave_tmp_files: list):
+async def batch_diff_review(
+    wave_tmp_files: list,
+    *,
+    journal=None,
+    session_id: str | None = None,
+):
     """
     Stateless async function that drives the diff-gate UI.
 
@@ -157,12 +162,16 @@ async def batch_diff_review(wave_tmp_files: list):
 
     console = Console()
     if config.verbose:
+        if journal is not None and session_id:
+            journal.enqueue_event(session_id, "heartbeat", {"phase": "diff_review"}, critical=False)
         choice = await asyncio.to_thread(
             Prompt.ask,
             "Approve wave changes? [Y(all)/N(none)/S(select)]",
             choices=["Y", "N", "S"],
             default="Y",
         )
+        if journal is not None and session_id:
+            journal.enqueue_event(session_id, "heartbeat", {"phase": "diff_review"}, critical=False)
     else:
         console.print("[green]Auto-approving wave changes (run with -v to review)[/green]")
         choice = "Y"

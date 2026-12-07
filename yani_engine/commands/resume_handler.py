@@ -57,6 +57,7 @@ async def handle_resume(
 
     drift: list[str] = []
     journal_error: str | None = None
+    latest_sid: str | None = None
     if journal is not None and os.path.isdir(os.path.join(".yani", "journal")):
         try:
             idx = await journal.read_index()
@@ -136,6 +137,8 @@ async def handle_resume(
                 "Aborting headless resume; re-run with --force after confirmation.[/bold red]"
             )
             return None
+        if journal is not None and latest_sid:
+            journal.enqueue_event(latest_sid, "heartbeat", {"phase": "resume_prompt"}, critical=False)
         confirm_j = Prompt.ask(
             "Session journal unreadable. Resume anyway? [y/N]",
             choices=["y", "n", "Y", "N"],
@@ -152,6 +155,8 @@ async def handle_resume(
                 "Aborting headless resume; re-run with --force after confirmation.[/bold red]"
             )
             return None
+        if journal is not None and latest_sid:
+            journal.enqueue_event(latest_sid, "heartbeat", {"phase": "resume_prompt"}, critical=False)
         confirm = Prompt.ask(
             "Git drift detected. Resume anyway? [y/N]",
             choices=["y", "n", "Y", "N"],
@@ -167,6 +172,8 @@ async def handle_resume(
 
     # Verbose gate: prevent agent lockups on headless execution
     if config.verbose:
+        if journal is not None and latest_sid:
+            journal.enqueue_event(latest_sid, "heartbeat", {"phase": "resume_prompt"}, critical=False)
         choice = Prompt.ask(
             "How would you like to handle them? [R(esume)/B(Rollback)/S(Skip)]",
             choices=["R", "B", "S"],
