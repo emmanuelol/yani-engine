@@ -25,6 +25,13 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _SCRIPTS_DIR.parent.parent.parent
+_ALLOWED_REL_SCRIPT_PREFIXES = (
+    "skills/yani-skill/scripts/",
+    "skills/generate-demo/scripts/",
+    "scripts/",
+)
+_EXECUTABLE_SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".rb", ".pl", ".ps1"}
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 try:
@@ -208,7 +215,11 @@ def _is_bootstrap_path(rel_posix: str) -> bool:
         norm = norm[2:]
     if norm in {"plan.json", "memory.md", "memory.md.lock"}:
         return True
-    return norm.startswith(".yani/") or norm.startswith("knowledge/")
+    if norm.startswith(".yani/") or norm.startswith("knowledge/"):
+        if Path(norm).suffix.lower() in _EXECUTABLE_SCRIPT_SUFFIXES:
+            return False
+        return True
+    return False
 
 
 def _normalize_rel_path(cwd: Path, raw_path: str) -> str | None:
@@ -282,6 +293,28 @@ def _is_orchestrator_proxy_cmd(tokens: list[str]) -> bool:
     return False
 
 
+def _is_trusted_recon_script(script_arg: str) -> bool:
+    p = Path(script_arg)
+    if p.name not in SAFE_RECON_SCRIPTS:
+        return False
+    try:
+        resolved = p.resolve()
+        for trusted_root in (_SCRIPTS_DIR.parent.parent.resolve(), (_PLUGIN_ROOT / "scripts").resolve()):
+            if resolved.is_relative_to(trusted_root):
+                return True
+    except OSError:
+        pass
+    if not p.is_absolute() and ".." not in p.parts:
+        norm = p.as_posix()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return any(
+            norm.startswith(prefix) and norm == f"{prefix}{p.name}"
+            for prefix in _ALLOWED_REL_SCRIPT_PREFIXES
+        )
+    return False
+
+
 def _is_safe_recon_command(tokens: list[str]) -> bool:
     if not tokens:
         return True
@@ -296,10 +329,11 @@ def _is_safe_recon_command(tokens: list[str]) -> bool:
 
     if head == "git":
         rest = tokens[1:]
-        # Skip global flags like -C <dir> or --no-pager
         i = 0
         while i < len(rest) and rest[i].startswith("-"):
-            if rest[i] in {"-C", "-c", "--git-dir", "--work-tree"}:
+            if rest[i] in {"-c", "--config-env"} or rest[i].startswith(("-c", "--config-env=")):
+                return False
+            if rest[i] in {"-C", "--git-dir", "--work-tree"}:
                 i += 2
             else:
                 i += 1
@@ -307,6 +341,8 @@ def _is_safe_recon_command(tokens: list[str]) -> bool:
             return True
         sub = rest[i]
         sub_args = rest[i + 1 :]
+        if any(a == "--output" or a.startswith("--output=") for a in sub_args):
+            return False
         if sub in SAFE_RECON_GIT_SUBCOMMANDS:
             return True
         if sub == "branch":
@@ -349,7 +385,7 @@ def _is_safe_recon_command(tokens: list[str]) -> bool:
         if rest[0] == "-m":
             return len(rest) >= 2 and rest[1] == "pytest"
         script_arg = next((a for a in rest if not a.startswith("-")), None)
-        if script_arg and Path(script_arg).name in SAFE_RECON_SCRIPTS:
+        if script_arg and _is_trusted_recon_script(script_arg):
             return True
         return False
 
@@ -368,7 +404,7 @@ def _git_dirty_files(cwd: Path) -> set[str] | None:
 
     changed: set[str] = set()
     st = subprocess.run(
-        ["git", "-C", str(cwd), "status", "--porcelain", "-uall"],
+        ["git", "-c", "core.quotepath=false", "-C", str(cwd), "status", "--porcelain", "-uall"],
         capture_output=True,
         text=True,
         timeout=8,
@@ -389,7 +425,7 @@ def _git_dirty_files(cwd: Path) -> set[str] | None:
                     changed.add(p)
 
     diff = subprocess.run(
-        ["git", "-C", str(cwd), "diff", "--name-only", "HEAD"],
+        ["git", "-c", "core.quotepath=false", "-C", str(cwd), "diff", "--name-only", "HEAD"],
         capture_output=True,
         text=True,
         timeout=8,
@@ -450,6 +486,7 @@ def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, 
     if tool_name in WRITE_TOOLS:
         raw_path = (
             tool_input.get("file_path")
+            or tool_input.get("notebook_path")
             or tool_input.get("path")
             or tool_input.get("target_file")
             or ""

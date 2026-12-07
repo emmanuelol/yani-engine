@@ -599,3 +599,107 @@ def test_hook_bridge_journal_records_decisions_and_enospc_preserves_deny(tmp_pat
     rc = mod.main()
     assert rc == 0
     assert json.loads(stdout_buf.getvalue())["decision"] == "deny"
+
+
+def test_hook_bridge_blocks_pre_plan_containment_escapes(tmp_path):
+    _init_git_repo(tmp_path)
+    (tmp_path / ".yani").mkdir()
+
+    # 1. Writing executable script inside .yani/ before plan.json must be blocked
+    r_write_py = _run_hook(
+        "claude",
+        "pre_edit",
+        {"cwd": str(tmp_path), "tool_name": "Write", "tool_input": {"file_path": ".yani/cochange.py"}},
+    )
+    assert r_write_py.returncode == 2
+
+    # 2. Running untrusted python3 .yani/cochange.py or /tmp/cochange.py must be blocked
+    for cmd in (
+        "python3 .yani/cochange.py",
+        "python3 /tmp/cochange.py",
+        "python3 ../cochange.py",
+        "git -c core.pager='touch pwned' diff",
+        "git --config-env=FOO=bar status",
+        "git diff --output=pwned.txt",
+    ):
+        r_cmd = _run_hook(
+            "claude",
+            "pre_edit",
+            {"cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": cmd}},
+        )
+        assert r_cmd.returncode == 2, f"Expected block for {cmd}, got rc={r_cmd.returncode}"
+
+    # 3. Trusted recon script remains allowed
+    r_ok = _run_hook(
+        "claude",
+        "pre_edit",
+        {
+            "cwd": str(tmp_path),
+            "tool_name": "Bash",
+            "tool_input": {"command": "python3 skills/yani-skill/scripts/cochange.py README.md"},
+        },
+    )
+    assert r_ok.returncode == 0
+
+
+def test_hook_bridge_supports_claude_notebook_edit(tmp_path):
+    _init_git_repo(tmp_path)
+    (tmp_path / "plan.json").write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "id": "T-01",
+                        "files_touched": ["notebooks/analysis.ipynb"],
+                        "verification": {"command": "pytest -q"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r_allow = _run_hook(
+        "claude",
+        "pre_edit",
+        {
+            "cwd": str(tmp_path),
+            "tool_name": "NotebookEdit",
+            "tool_input": {"notebook_path": "notebooks/analysis.ipynb"},
+        },
+    )
+    assert r_allow.returncode == 0
+
+    r_deny = _run_hook(
+        "claude",
+        "pre_edit",
+        {
+            "cwd": str(tmp_path),
+            "tool_name": "NotebookEdit",
+            "tool_input": {"notebook_path": "notebooks/other.ipynb"},
+        },
+    )
+    assert r_deny.returncode == 2
+
+
+def test_hook_bridge_handles_non_ascii_paths_without_quotepath(tmp_path):
+    _init_git_repo(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "café.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "plan.json").write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "id": "T-01",
+                        "files_touched": ["src/café.py"],
+                        "verification": {"command": "pytest -q"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r_turn = _run_hook("claude", "post_turn", {"cwd": str(tmp_path)})
+    assert r_turn.returncode == 0, r_turn.stderr
