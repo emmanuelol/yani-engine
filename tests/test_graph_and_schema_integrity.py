@@ -265,3 +265,75 @@ async def test_diagnostics_sweep_enforces_guard_budget_and_non_json_fail_closed(
     assert "LSP_RAW" in digest
 
 
+@pytest.mark.asyncio
+async def test_large_ast_payload_not_fail_open_on_bound_output_and_clean_no_refs(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+    from yani_engine.core.planner import WavePlanner
+
+    # > 8000 chars JSON payload would be truncated by bound_output if parsed post-bounding
+    many = [{"path": f"pkg/mod_{i:03d}_extra_long_module_name.py", "qualname": "fn"} for i in range(180)]
+    raw_json = json.dumps(many)
+    assert len(raw_json) > 8000
+
+    cg_sess = AsyncMock()
+    cg_sess.call_tool.return_value = SimpleNamespace(content=[SimpleNamespace(text=raw_json)])
+    lsp_sess = AsyncMock()
+    lsp_sess.call_tool.return_value = SimpleNamespace(
+        content=[SimpleNamespace(text="No references found.")]
+    )
+
+    guard = McpPolicyGuard.from_repo(tmp_path)
+    planner = WavePlanner(mcp_sessions={"codegraph": cg_sess, "mcp_language_server": lsp_sess})
+    radius = await planner.compute_consensus_blast_radius(
+        "fn", "pkg/mod_000.py", max_union_symbols=20, repo_root=tmp_path, policy_guard=guard
+    )
+    assert len(radius.ast_symbols) == 180
+    assert radius.blocked is True
+    assert radius.lsp_symbols == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_wave_planner_enforces_consensus_blocked_and_policy_lsp_enabled(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from yani_engine.core.planner import WavePlanner
+    from yani_engine.core.types import DependencyGraphError
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "memory.md").write_text(
+        "# Memory\n\n## Task Registry\n"
+        "| Task ID | Title | Type | Status | Owner | Depends On | Assigned Session | Checkpoint |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| T-001 | A | change | pending | w1 | none | S-1 | none |\n\n"
+        "## Task Details\n"
+        "### T-001: A\n"
+        "- **Outputs**: a.py\n",
+        encoding="utf-8",
+    )
+
+    # Policy lsp_enabled=True with missing LSP session must fail closed in get_pending_waves
+    planner_missing_lsp = WavePlanner(mcp_sessions={}, lsp_enabled=True)
+    with pytest.raises(DependencyGraphError, match="LSP"):
+        await planner_missing_lsp.get_pending_waves()
+
+    # > 20 impacted symbols triggers consensus.blocked -> DependencyGraphError in get_pending_waves
+    many = [{"path": f"m_{i}.py", "qualname": "fn"} for i in range(25)]
+    cg_sess = AsyncMock()
+    cg_sess.call_tool.return_value = SimpleNamespace(content=[SimpleNamespace(text=json.dumps(many))])
+    lsp_sess = AsyncMock()
+    lsp_sess.call_tool.return_value = SimpleNamespace(content=[SimpleNamespace(text="[]")])
+    planner_blocked = WavePlanner(
+        mcp_sessions={"codegraph": cg_sess, "mcp_language_server": lsp_sess},
+        lsp_enabled=True,
+    )
+    with pytest.raises(DependencyGraphError, match="Blast radius blocked"):
+        await planner_blocked.get_pending_waves()
+
+
+

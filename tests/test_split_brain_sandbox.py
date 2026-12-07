@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+
 def test_split_brain_sandbox():
     """Verify that file writes accurately sync to Docker shadow mounts."""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -32,7 +33,9 @@ async def test_warmup_plane_b_uses_warmup_span_budget():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
 
     from yani_engine.commands.llm_handlers import warmup_plane_b
     from yani_engine.core.telemetry import init_telemetry
@@ -55,3 +58,14 @@ async def test_warmup_plane_b_uses_warmup_span_budget():
     warmup_spans = [s for s in spans if s.name == "plane_b.warmup"]
     assert len(warmup_spans) == 1
     assert warmup_spans[0].attributes["mcp.timeout_ms"] == 60000
+
+
+def test_find_probe_python_file_excludes_yani_shadow(tmp_path):
+    from yani_engine.commands.llm_handlers import _find_probe_python_file
+
+    (tmp_path / ".yani" / "shadow_w1").mkdir(parents=True)
+    (tmp_path / ".yani" / "shadow_w1" / "bad.py").write_text("x = 1\n", encoding="utf-8")
+    assert _find_probe_python_file(tmp_path) is None
+
+    (tmp_path / "app.py").write_text("y = 2\n", encoding="utf-8")
+    assert _find_probe_python_file(tmp_path) == "app.py"

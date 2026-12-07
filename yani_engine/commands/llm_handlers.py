@@ -47,19 +47,19 @@ def _find_probe_python_file(repo_root: Path) -> str | None:
             rel = candidate.relative_to(repo_root).as_posix()
         except ValueError:
             continue
-        if not rel.startswith((".git/", ".venv/", "venv/", "__pycache__/")):
+        if not rel.startswith((".git/", ".venv/", "venv/", "__pycache__/", ".yani/")):
             return rel
     return None
 
 
-async def warmup_plane_b(orchestrator: "LLMOrchestrator") -> dict[str, object]:
+async def warmup_plane_b(orchestrator: LLMOrchestrator) -> dict[str, object]:
     """Warm up CodeGraph + LSP concurrently under SpanBudgetClass.WARMUP (60000ms)."""
     warmup_ms = 60000
     guard = getattr(orchestrator, "mcp_policy_guard", None)
     if guard is None:
         try:
             guard = McpPolicyGuard.from_repo(Path.cwd())
-        except Exception:
+        except (OSError, ValueError, PermissionError, RuntimeError):
             guard = None
     if guard is not None and hasattr(guard, "_span_budgets_ms"):
         warmup_ms = int(guard._span_budgets_ms.get(SpanBudgetClass.WARMUP.value, 60000))
@@ -76,7 +76,7 @@ async def warmup_plane_b(orchestrator: "LLMOrchestrator") -> dict[str, object]:
                 timeout=timeout_s,
             )
             return "codegraph"
-        except Exception as exc:
+        except (OSError, TimeoutError, RuntimeError, PermissionError, ValueError) as exc:
             logger.warning("CodeGraph warmup failed", error=str(exc))
             return None
 
@@ -94,7 +94,7 @@ async def warmup_plane_b(orchestrator: "LLMOrchestrator") -> dict[str, object]:
                 timeout=timeout_s,
             )
             return "mcp_language_server"
-        except Exception as exc:
+        except (OSError, TimeoutError, RuntimeError, PermissionError, ValueError) as exc:
             logger.warning("LSP warmup failed", file=probe_file, error=str(exc))
             return None
 

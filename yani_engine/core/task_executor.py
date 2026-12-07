@@ -41,17 +41,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from yani_engine.core.config import config
-from yani_engine.core.mcp_policy import DEFAULT_SPAN_BUDGETS_MS, McpPolicyGuard, SpanBudgetClass
-from yani_engine.core.telemetry import bind_journal_session
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
+from yani_engine.core.mcp_policy import (
+    DEFAULT_SPAN_BUDGETS_MS,
+    McpPolicyGuard,
+    SpanBudgetClass,
+)
+from yani_engine.core.sandbox import execute_bash
 from yani_engine.core.state import (
     ASTMemoryMapper,
     append_session_log_row,
     flush_task_registry,
+    read_file,
     update_task_registry_row,
 )
-from yani_engine.core.sandbox import execute_bash
-from yani_engine.core.state import read_file
+from yani_engine.core.telemetry import bind_journal_session
 from yani_engine.core.types import BudgetExhaustedException
 
 if TYPE_CHECKING:
@@ -159,8 +163,14 @@ async def run_scoped_diagnostics_sweep(
         raise RuntimeError("LSP diagnostics session unavailable (fail-closed)")
 
     guard = getattr(orchestrator, "mcp_policy_guard", None) or McpPolicyGuard.from_repo(Path.cwd())
-    budgets = getattr(guard, "_span_budgets_ms", DEFAULT_SPAN_BUDGETS_MS)
-    sweep_timeout_s = max(float(budgets.get(SpanBudgetClass.DIAGNOSTICS_SWEEP.value, 30000)) / 1000.0, 0.01)
+    raw_budgets = getattr(guard, "_span_budgets_ms", None)
+    if isinstance(raw_budgets, dict) and SpanBudgetClass.DIAGNOSTICS_SWEEP.value in raw_budgets:
+        sweep_timeout_ms = float(raw_budgets[SpanBudgetClass.DIAGNOSTICS_SWEEP.value])
+    elif hasattr(guard, "timeout_ms_for"):
+        sweep_timeout_ms = float(guard.timeout_ms_for("mcp_language_server"))
+    else:
+        sweep_timeout_ms = float(DEFAULT_SPAN_BUDGETS_MS[SpanBudgetClass.DIAGNOSTICS_SWEEP.value])
+    sweep_timeout_s = max(sweep_timeout_ms / 1000.0, 0.01)
     deadline = time.monotonic() + sweep_timeout_s
 
     session = sessions["mcp_language_server"]
@@ -190,6 +200,9 @@ async def run_scoped_diagnostics_sweep(
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError:
+            lowered = raw_text.lower()
+            if "no diagnostics" in lowered or "0 errors" in lowered or "0 diagnostics" in lowered:
+                continue
             all_diags.append(
                 {
                     "file": file_path,
@@ -250,18 +263,28 @@ def _compute_import_dependents(edited_files: set[str], repo_root: Path) -> tuple
             rel = str(py_file.relative_to(repo_root)).replace("\\", "/")
         except ValueError:
             continue
-        if rel.startswith((".git/", ".venv/", "venv/", "__pycache__/")):
+        if rel.startswith((".git/", ".venv/", "venv/", "__pycache__/", ".yani/")):
             continue
         try:
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
         except (SyntaxError, OSError):
             continue
+        pkg_parts = rel.split("/")[:-1]
         mods: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 mods.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                mods.add(node.module)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    up = node.level - 1
+                    base_parts = pkg_parts[: max(len(pkg_parts) - up, 0)]
+                    if node.module:
+                        mods.add(".".join([*base_parts, node.module]))
+                    else:
+                        for alias in node.names:
+                            mods.add(".".join([*base_parts, alias.name]))
+                elif node.module:
+                    mods.add(node.module)
         imports_by_file[rel] = mods
 
     direct: set[str] = set()
@@ -280,6 +303,28 @@ def _compute_import_dependents(edited_files: set[str], repo_root: Path) -> tuple
             transitive.add(rel)
 
     return direct, transitive
+
+
+async def _collect_git_edited_files() -> set[str]:
+    try:
+        res = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "diff", "--name-only", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            res = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "diff", "--name-only"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        return {line.strip() for line in res.stdout.splitlines() if line.strip()}
+    except (OSError, subprocess.SubprocessError):
+        return set()
 
 
 class TaskExecutor:
@@ -574,19 +619,7 @@ Mandatory rules:
                     "mcp_language_server" in (getattr(o, "mcp_sessions", {}) or {})
                 )
                 if lsp_active:
-                    try:
-                        git_modified = set(
-                            (
-                                await asyncio.to_thread(
-                                    subprocess.run,
-                                    ["git", "diff", "--name-only"],
-                                    capture_output=True,
-                                    text=True,
-                                )
-                            ).stdout.splitlines()
-                        )
-                    except Exception:
-                        git_modified = set()
+                    git_modified = await _collect_git_edited_files()
                     edited_files = {p for p in (task_outputs | git_modified) if p}
                     post_sources = _read_python_sources(edited_files)
                     direct_deps, transitive_deps = _compute_import_dependents(edited_files, Path.cwd())
@@ -610,7 +643,10 @@ Mandatory rules:
                             session_id=session_id,
                         )
                         o.budget_manager.check_and_harvest()
+                        git_modified = await _collect_git_edited_files()
+                        edited_files = {p for p in (task_outputs | git_modified) if p}
                         post_sources = _read_python_sources(edited_files)
+                        direct_deps, transitive_deps = _compute_import_dependents(edited_files, Path.cwd())
                         has_diag_err, diag_digest = await run_scoped_diagnostics_sweep(
                             o,
                             edited_files=edited_files,

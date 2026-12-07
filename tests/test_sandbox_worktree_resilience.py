@@ -168,3 +168,45 @@ async def test_diagnostics_timeout_fails_closed():
             pre_sources={"edited.py": "x = 1\n"},
             post_sources={"edited.py": "x = 2\n"},
         )
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_clean_text_and_exclude_yani_shadow_and_relative_imports(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from yani_engine.core.task_executor import (
+        _compute_import_dependents,
+        run_scoped_diagnostics_sweep,
+    )
+
+    # Clean plain-text response must not raise LSP_RAW
+    lsp_sess = MagicMock()
+    lsp_sess.call_tool = AsyncMock(
+        return_value=SimpleNamespace(content=[SimpleNamespace(text="No diagnostics found.")])
+    )
+    orch = SimpleNamespace(mcp_sessions={"mcp_language_server": lsp_sess})
+    has_err, digest = await run_scoped_diagnostics_sweep(
+        orch,
+        edited_files={"a.py"},
+        direct_dependents=set(),
+        transitive_dependents=set(),
+        pre_sources={"a.py": "x = 1\n"},
+        post_sources={"a.py": "x = 1\n"},
+    )
+    assert has_err is False
+    assert digest == ""
+
+    # .yani/shadow_* must be excluded and relative imports resolved
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "utils.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "pkg" / "caller.py").write_text("from . import utils\n", encoding="utf-8")
+    (tmp_path / ".yani" / "shadow_w1" / "pkg").mkdir(parents=True)
+    (tmp_path / ".yani" / "shadow_w1" / "pkg" / "shadow_caller.py").write_text(
+        "from pkg import utils\n", encoding="utf-8"
+    )
+
+    direct, transitive = _compute_import_dependents({"pkg/utils.py"}, tmp_path)
+    assert "pkg/caller.py" in direct
+    assert all(not p.startswith(".yani/") for p in direct | transitive)

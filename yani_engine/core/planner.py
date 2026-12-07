@@ -5,10 +5,17 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from yani_engine.core.mcp_policy import DEFAULT_SPAN_BUDGETS_MS, McpPolicyGuard, SpanBudgetClass
-from yani_engine.core.state import TaskRegistryState, execute_impact_analysis_safe, get_dynamic_timeout
+from yani_engine.core.mcp_policy import (
+    DEFAULT_SPAN_BUDGETS_MS,
+    McpPolicyGuard,
+    SpanBudgetClass,
+)
+from yani_engine.core.state import (
+    TaskRegistryState,
+    execute_impact_analysis_safe,
+    get_dynamic_timeout,
+)
 from yani_engine.core.telemetry import record_consensus_disagreement
 from yani_engine.core.types import DependencyGraphError
 
@@ -102,11 +109,10 @@ def _parse_ast_impact_payload(raw_text: str) -> set[SymbolRef]:
 
 
 def _normalize_rel_path(file_val: str, repo_root: Path) -> str:
-    if file_val.startswith("file://"):
-        file_val = file_val[len("file://") :]
+    file_val = file_val.removeprefix("file://")
     try:
         return str(Path(file_val).resolve().relative_to(repo_root.resolve())).replace("\\", "/")
-    except Exception:
+    except (OSError, ValueError):
         return file_val.replace("\\", "/").removeprefix("./")
 
 
@@ -117,6 +123,9 @@ def _parse_lsp_references_payload(raw_text: str, repo_root: Path) -> set[SymbolR
     try:
         data = json.loads(stripped)
     except json.JSONDecodeError:
+        lowered = stripped.lower()
+        if "no references" in lowered or "0 references" in lowered:
+            return set()
         out: set[SymbolRef] = set()
         for raw_line in stripped.splitlines():
             line_str = raw_line.strip()
@@ -148,10 +157,16 @@ def _parse_lsp_references_payload(raw_text: str, repo_root: Path) -> set[SymbolR
     return out
 
 class WavePlanner:
-    def __init__(self, start_at_index: int = 0, mcp_sessions: dict = None):
+    def __init__(
+        self,
+        start_at_index: int = 0,
+        mcp_sessions: dict | None = None,
+        lsp_enabled: bool = False,
+    ):
         self.start_at_index = start_at_index
         self._impact_cache: dict[str, str] = {}  # Cache impact outputs per file
         self.mcp_sessions = mcp_sessions or {}
+        self.lsp_enabled = lsp_enabled
 
     async def _get_file_impact(self, file_path: str) -> str:
         """Fetches and caches CodeGraph impact output once per file."""
@@ -210,8 +225,8 @@ class WavePlanner:
                 timeout=query_timeout_s,
             )
             raw_cg = "\n".join(x.text for x in getattr(cg_res, "content", []) if hasattr(x, "text"))
-            bounded_cg = guard.bound_output("codegraph", "codegraph_impact", raw_cg).content
-            ast_syms = _parse_ast_impact_payload(bounded_cg)
+            guard.bound_output("codegraph", "codegraph_impact", raw_cg)
+            ast_syms = _parse_ast_impact_payload(raw_cg)
 
         lsp_syms: set[SymbolRef] = set()
         degraded_ast_only = False
@@ -321,13 +336,23 @@ class WavePlanner:
                                 break
                         if import_coupled:
                             break
-                    if not import_coupled and ("codegraph" in self.mcp_sessions or "mcp_language_server" in self.mcp_sessions):
+                    if not import_coupled and (
+                        "codegraph" in self.mcp_sessions
+                        or "mcp_language_server" in self.mcp_sessions
+                        or self.lsp_enabled
+                    ):
                         for task_file in task_files:
                             consensus = await self.compute_consensus_blast_radius(
                                 target_symbol=Path(task_file).stem,
                                 file_path=task_file,
-                                lsp_enabled="mcp_language_server" in self.mcp_sessions,
+                                lsp_enabled=self.lsp_enabled
+                                or ("mcp_language_server" in self.mcp_sessions),
                             )
+                            if consensus.blocked:
+                                raise DependencyGraphError(
+                                    f"Blast radius blocked for {task_file}: "
+                                    f"{len(consensus.union_symbols)} symbols exceeds cap"
+                                )
                             if set(consensus.dependent_files).intersection(claimed_files_in_wave):
                                 import_coupled = True
                                 break
