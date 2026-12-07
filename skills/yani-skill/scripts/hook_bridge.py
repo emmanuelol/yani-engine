@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -497,6 +498,185 @@ def _handle_session_start(host: str, cwd: Path) -> int:
     return _allow(host, extra=extra)
 
 
+def _bounded_gate_json(payload: dict[str, Any], max_chars: int = 1200) -> str:
+    """Serialize valid JSON strictly <= max_chars without mid-string slicing."""
+    rendered = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if len(rendered) <= max_chars:
+        return rendered
+    slim = dict(payload)
+    if "reason" in slim and isinstance(slim["reason"], str):
+        slim["reason"] = slim["reason"][:160]
+    rendered = json.dumps(slim, separators=(",", ":"), ensure_ascii=False)
+    if len(rendered) <= max_chars:
+        return rendered
+    return json.dumps(
+        {"gate": payload.get("gate", "socket_preinstall"), "status": payload.get("status", "failed")},
+        separators=(",", ":"),
+    )
+
+
+def _normalize_pkg_name(ecosystem: str, spec: str) -> str:
+    """Strip version specifiers and PEP 508 extras while preserving npm @scope/name."""
+    if ecosystem == "npm" and spec.startswith("@"):
+        at_idx = spec.find("@", 1)
+        return spec[:at_idx] if at_idx != -1 else spec
+    base = re.split(r"[=<>!~@]", spec, maxsplit=1)[0] or spec
+    return base.split("[", 1)[0] or base
+
+
+def _extract_install_packages(cmd: str) -> tuple[str | None, list[str], bool]:
+    """Return (ecosystem, package_specs, parse_ok) if cmd is a package install command."""
+    try:
+        tokens = _strip_env_and_rtk(shlex.split(cmd))
+    except ValueError:
+        if any(kw in cmd for kw in ("pip install", "uv add", "uv pip install", "npm install", "npm i ", "pnpm add")):
+            return "unknown", [], False
+        return None, [], True
+
+    if len(tokens) < 2:
+        return None, [], True
+
+    head = (tokens[0], tokens[1])
+    ecosystem: str | None = None
+    rest = tokens[2:]
+    if head in {("pip", "install"), ("pip3", "install"), ("uv", "add")}:
+        ecosystem = "pypi"
+    elif len(tokens) >= 3 and tokens[:3] == ["uv", "pip", "install"]:
+        ecosystem = "pypi"
+        rest = tokens[3:]
+    elif head in {("npm", "install"), ("npm", "i"), ("pnpm", "add")}:
+        ecosystem = "npm"
+    elif len(tokens) >= 4 and tokens[0].startswith("python") and tokens[1:4] == ["-m", "pip", "install"]:
+        ecosystem = "pypi"
+        rest = tokens[4:]
+
+    if ecosystem is None:
+        return None, [], True
+
+    pkgs: list[str] = []
+    has_manifest_or_editable = False
+    skip_next = False
+    for tok in rest:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in {"-r", "--requirement", "-c", "--constraint", "-e", "--editable"}:
+            has_manifest_or_editable = True
+            skip_next = True
+            continue
+        if tok == "--index-url":
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        pkgs.append(tok)
+
+    # Bare `npm install` / `pnpm add` or explicit `-r`/`-e` manifest installs are valid without direct pkg specs
+    is_valid = len(pkgs) > 0 or has_manifest_or_editable or (ecosystem == "npm" and len(rest) == 0)
+    return ecosystem, pkgs, is_valid
+
+
+def check_socket_preinstall(
+    cwd: Path,
+    cmd: str,
+    *,
+    score_fn: Any = None,
+) -> tuple[bool, str, str]:
+    """Credential-aware Socket supply-chain pre-install gate (C4)."""
+    ecosystem, pkgs, parse_ok = _extract_install_packages(cmd)
+    if ecosystem is None:
+        return False, "not_install", ""
+
+    policy = load_safety_policy(cwd)
+    if policy.get("fail_closed"):
+        msg = _bounded_gate_json(
+            {"gate": "socket_preinstall", "status": "failed", "reason": policy.get("error", "python>=3.11 required")}
+        )
+        return True, "failed", msg
+
+    sock_cfg = policy.get("gate_policy", {}).get("gates", {}).get("socket_preinstall", {})
+    if sock_cfg.get("enabled") is False:
+        return False, "skipped_policy", ""
+
+    min_score = float(sock_cfg.get("min_supply_chain_score", 0.65))
+    block_missing_creds = bool(sock_cfg.get("block_on_missing_credentials", False))
+    block_missing_tool = bool(sock_cfg.get("block_on_missing_tool", False))
+
+    has_creds = bool(
+        os.environ.get("SOCKET_SECURITY_API_KEY") or os.environ.get("SOCKET_API_KEY")
+    )
+    if score_fn is None and not has_creds:
+        if block_missing_creds:
+            msg = _bounded_gate_json(
+                {"gate": "socket_preinstall", "status": "failed", "reason": "missing Socket API credentials"}
+            )
+            return True, "failed", msg
+        return False, "skipped_policy", "socket_preinstall skipped_policy: missing credentials"
+
+    if score_fn is None and shutil.which("socket") is None:
+        if block_missing_tool:
+            msg = _bounded_gate_json(
+                {"gate": "socket_preinstall", "status": "skipped_missing_tool", "reason": "socket CLI missing"}
+            )
+            return True, "skipped_missing_tool", msg
+        return False, "skipped_missing_tool", "socket_preinstall skipped_missing_tool: socket CLI missing"
+
+    if not parse_ok:
+        msg = _bounded_gate_json(
+            {"gate": "socket_preinstall", "status": "failed", "reason": "unparseable package install command"}
+        )
+        return True, "failed", msg
+
+    if not pkgs:
+        return False, "passed", ""
+
+    for pkg in pkgs:
+        clean_pkg = _normalize_pkg_name(ecosystem, pkg)
+        if score_fn is not None:
+            score = float(score_fn(ecosystem, clean_pkg))
+        else:
+            try:
+                proc = subprocess.run(
+                    ["socket", "package", "score", ecosystem, clean_pkg, "--json"],
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    msg = _bounded_gate_json(
+                        {
+                            "gate": "socket_preinstall",
+                            "status": "failed",
+                            "reason": f"socket CLI exited {proc.returncode}: {proc.stderr.strip()[:120]}",
+                        }
+                    )
+                    return True, "failed", msg
+                data = json.loads(proc.stdout) if proc.stdout.strip() else {}
+                score = float(data.get("score", 0.0))
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+                msg = _bounded_gate_json(
+                    {"gate": "socket_preinstall", "status": "failed", "reason": f"socket query failed: {exc}"}
+                )
+                return True, "failed", msg
+
+        if score < min_score:
+            msg = _bounded_gate_json(
+                {
+                    "gate": "socket_preinstall",
+                    "status": "failed",
+                    "blocking": True,
+                    "package": clean_pkg,
+                    "score": score,
+                    "min_score": min_score,
+                }
+            )
+            return True, "failed", msg
+
+    return False, "passed", ""
+
+
 def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, Any]) -> int:
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input")
@@ -551,6 +731,17 @@ def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, 
             return _ok()
         if _is_destructive_command(cmd):
             return _deny(f"Blocked destructive shell command: '{cmd}'")
+
+        sock_blocked, sock_status, sock_msg = check_socket_preinstall(cwd, cmd)
+        if sock_blocked:
+            return _deny(sock_msg)
+        if sock_status in {"skipped_policy", "skipped_missing_tool"} and sock_msg:
+            _journal_record(
+                cwd,
+                "hook_decision",
+                {"host": host, "event": "socket_preinstall", "status": sock_status, "note": sock_msg},
+                critical=False,
+            )
 
         has_compound = any(tok in cmd for tok in FORBIDDEN_COMPOUND_TOKENS)
         if not has_compound:

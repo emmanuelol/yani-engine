@@ -24,7 +24,10 @@ import re
 import shlex
 import asyncio
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from yani_engine.core._gate_core import format_bounded_digest, run_plane_c_gates
 
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
@@ -41,6 +44,18 @@ if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
 
 
+def run_pre_diff_plane_c_gate(
+    repo_root: Path | None = None,
+    *,
+    files: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Run Plane-C gates before Diff-Gate; returns (blocked, bounded_digest_json)."""
+    root = repo_root or Path.cwd()
+    results = run_plane_c_gates(root, files=files)
+    blocked = any(r.blocking for r in results)
+    return blocked, format_bounded_digest(results)
+
+
 async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
     """
     Drives the audit command end-to-end.
@@ -53,6 +68,7 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
                       future --task-id / --max-attempts flags).
     """
     from rich.console import Console
+    from rich.markup import escape as rich_escape
     from rich.table import Table
 
     console = Console()
@@ -69,6 +85,27 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
 
     if not review_tasks:
         console.print("[green]No tasks currently awaiting review.[/green]")
+        return
+
+    changed_files: list[str] | None = None
+    git_res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "--name-only", "HEAD"],
+        cwd=str(Path.cwd()),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if git_res.returncode == 0:
+        changed_files = [f for f in git_res.stdout.splitlines() if f.strip()]
+
+    blocked, plane_c_digest = await asyncio.to_thread(
+        run_pre_diff_plane_c_gate,
+        Path.cwd(),
+        files=changed_files,
+    )
+    if blocked:
+        console.print(f"[red]Plane-C gate blocked Diff-Gate:[/red] {rich_escape(plane_c_digest)}")
         return
 
 

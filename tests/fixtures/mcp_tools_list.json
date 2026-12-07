@@ -1,90 +1,235 @@
 {
   "codegraph": [
     {
-      "name": "codegraph_explore",
-      "description": "Explore repository symbols and call graph",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "query": { "type": "string" }
-        },
-        "required": ["query"]
-      }
-    },
-    {
-      "name": "codegraph_node",
-      "description": "Inspect a single AST symbol node",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "id": { "type": "string" }
-        },
-        "required": ["id"]
-      }
-    },
-    {
-      "name": "codegraph_impact",
-      "description": "Compute AST blast radius for a symbol",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "target": { "type": "string" }
-        },
-        "required": ["target"]
-      }
-    },
-    {
       "name": "codegraph_callers",
-      "description": "List callers of a symbol",
+      "description": "List functions that call <symbol>. For the full flow, use codegraph_explore.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "symbol": { "type": "string" }
+          "symbol": {
+            "type": "string",
+            "description": "Name of the function, method, or class to find callers for"
+          },
+          "file": {
+            "type": "string",
+            "description": "Narrow to the definition in this file (path or suffix) when several same-named symbols exist (e.g. one UserService per app in a monorepo)"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Maximum number of callers to return (default: 20)",
+            "default": 20
+          },
+          "offset": {
+            "type": "number",
+            "description": "Number of callers to skip before listing, to page past `limit` (default: 0)",
+            "default": 0
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "Absolute path to the project to query (or any directory inside it) \u2014 codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session's default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project)."
+          }
         },
-        "required": ["symbol"]
+        "required": [
+          "symbol"
+        ]
       }
     },
     {
       "name": "codegraph_callees",
-      "description": "List callees of a symbol",
+      "description": "List functions that <symbol> calls. For the full flow, use codegraph_explore.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "symbol": { "type": "string" }
+          "symbol": {
+            "type": "string",
+            "description": "Name of the function, method, or class to find callees for"
+          },
+          "file": {
+            "type": "string",
+            "description": "Narrow to the definition in this file (path or suffix) when several same-named symbols exist"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Maximum number of callees to return (default: 20)",
+            "default": 20
+          },
+          "offset": {
+            "type": "number",
+            "description": "Number of callees to skip before listing, to page past `limit` (default: 0)",
+            "default": 0
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "Absolute path to the project to query (or any directory inside it) \u2014 codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session's default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project)."
+          }
         },
-        "required": ["symbol"]
+        "required": [
+          "symbol"
+        ]
+      }
+    },
+    {
+      "name": "codegraph_impact",
+      "description": "List symbols affected by changing <symbol>. Use before a refactor.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "description": "Name of the symbol to analyze impact for"
+          },
+          "file": {
+            "type": "string",
+            "description": "Narrow to the definition in this file (path or suffix) when several same-named symbols exist"
+          },
+          "depth": {
+            "type": "number",
+            "description": "How many levels of dependencies to traverse (default: 2)",
+            "default": 2
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "Absolute path to the project to query (or any directory inside it) \u2014 codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session's default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project)."
+          }
+        },
+        "required": [
+          "symbol"
+        ]
+      }
+    },
+    {
+      "name": "codegraph_node",
+      "description": "Two modes. (1) READ A FILE \u2014 use INSTEAD of the Read tool: pass `file` (a path or basename) with no `symbol` and it returns that file's current on-disk source with line numbers, exactly the shape Read gives you (`<n>\\t<line>`, safe to Edit from), narrowable with `offset`/`limit` just like Read \u2014 PLUS a one-line note of which files depend on it. Same bytes as Read, faster (served from the index), with the blast radius attached. Use it whenever you would Read a source file. (2) ONE SYMBOL you can name \u2014 its location, signature, verbatim source (includeCode=true) and caller/callee trail in one call, so before changing it you see what calls it and what your edit would break. For an AMBIGUOUS name it returns EVERY matching definition's body in one call (so you never Read a file to find the right overload); pass `file`/`line` to pin one. Use codegraph_explore for several related symbols or the full flow.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "description": "Name of the symbol to read (symbol mode). Omit it and pass `file` alone to read a whole file like Read."
+          },
+          "includeCode": {
+            "type": "boolean",
+            "description": "Symbol mode: include the symbol's full body (default: false). Ignored in file mode, which always returns source unless `symbolsOnly` is set.",
+            "default": false
+          },
+          "file": {
+            "type": "string",
+            "description": "A file path or basename (e.g. \"harness.rs\", \"src/auth/session.ts\"). Pass it ALONE (no symbol) to READ the file like the Read tool \u2014 its full source with line numbers + which files depend on it. Or pass it WITH a symbol to disambiguate an overloaded name to the definition in this file."
+          },
+          "offset": {
+            "type": "number",
+            "description": "File mode: 1-based line to start reading from, exactly like Read's offset. Defaults to the start of the file."
+          },
+          "limit": {
+            "type": "number",
+            "description": "File mode: maximum number of lines to return, exactly like Read's limit. Defaults to the whole file (capped at 2000 lines, like Read)."
+          },
+          "symbolsOnly": {
+            "type": "boolean",
+            "description": "File mode: return just the file's symbol map + dependents (a cheap structural overview) instead of its source.",
+            "default": false
+          },
+          "line": {
+            "type": "number",
+            "description": "Symbol mode only: disambiguate to the definition at/around this line (use with the file:line a trail showed you)."
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "Absolute path to the project to query (or any directory inside it) \u2014 codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session's default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project)."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "codegraph_explore",
+      "description": "PRIMARY TOOL \u2014 call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Returns the verbatim source of the relevant symbols grouped by file in ONE capped call (Read-equivalent \u2014 treat the shown source as already Read; do NOT re-open those files), plus the call path among them. Query can be a natural-language question OR a bag of symbol/file names. Usually the ONLY call you need \u2014 more accurate context, in far fewer tokens and round-trips than a search/Read/Grep loop. Exploration guidance \u2014 advisory only, NOT a quota: ~1 focused calls usually cover this project (105 files indexed), and extra calls are never rejected or rate-limited.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Symbol names, file names, or short code terms to explore (e.g., \"AuthService loginUser session-manager\", \"GraphTraverser BFS impact traversal.ts\"). For a flow question, name the symbols spanning the flow (e.g. \"mutateElement renderScene\"). A natural-language question works too."
+          },
+          "maxFiles": {
+            "type": "number",
+            "description": "Maximum number of files to return source from, 1\u201320. Omit it to use a default sized to the project (4 files below 150 indexed files, 5 below 500, 8 otherwise). Total output is also capped by characters (about 13K\u201324K by project size), so a higher maxFiles spreads that budget over more files rather than returning more text."
+          },
+          "projectPath": {
+            "type": "string",
+            "description": "Absolute path to the project to query (or any directory inside it) \u2014 codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session's default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project)."
+          }
+        },
+        "required": [
+          "query"
+        ]
       }
     },
     {
       "name": "codegraph_status",
-      "description": "Report CodeGraph index status",
+      "description": "Index health check: files, nodes, edges, last indexed time, and added/modified/removed counts. Skip unless debugging.",
       "inputSchema": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "description": "Absolute path to the project to query (or any directory inside it) \u2014 codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session's default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project)."
+          }
+        }
       }
     }
   ],
   "context7": [
     {
       "name": "resolve-library-id",
-      "description": "Resolve a library name to a Context7-compatible library ID",
+      "description": "Call this first for a question about a library, SDK, API, or CLI tool, unless the user pasted its docs. Returns library IDs.\n\nYou MUST call this function before 'Query Documentation' tool to obtain a valid Context7-compatible library ID UNLESS the user explicitly provides a library ID in the format '/org/project' or '/org/project/version' in their query.\n\nEach result includes:\n- Library ID: Context7-compatible identifier (format: /org/project)\n- Name: Library or package name\n- Description: Short summary\n- Code Snippets: Number of available code examples\n- Source Reputation: Authority indicator (High, Medium, Low, or Unknown)\n- Benchmark Score: Quality indicator (100 is the highest score)\n\nFor best results, select libraries based on name match, source reputation, snippet coverage, benchmark score, and relevance to your use case.\n\nSelection Process:\n1. Analyze the query to understand what library/package the user is looking for\n2. Return the most relevant match based on:\n- Name similarity to the query (exact matches prioritized)\n- Description relevance to the query's intent\n- Documentation coverage (prioritize libraries with higher Code Snippet counts)\n- Source reputation (consider libraries with High or Medium reputation more authoritative)\n- Benchmark Score: Quality indicator (100 is the highest score)\n\nResponse Format:\n- Return the selected library ID in a clearly marked section\n- Provide a brief explanation for why this library was chosen\n- If multiple good matches exist, acknowledge this but proceed with the most relevant one\n- If no good matches exist, clearly state this and suggest query refinements\n\nFor ambiguous queries, request clarification before proceeding with a best-guess match.\n\nIMPORTANT: Do not call this tool more than 3 times per question. If you cannot find what you need after 3 calls, use the best result you have.",
       "inputSchema": {
         "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
-          "libraryName": { "type": "string" }
+          "query": {
+            "type": "string",
+            "description": "What to look up in the library's documentation. This is used to rank library results by relevance to what the user is trying to accomplish. The query is sent to the Context7 API for processing. Do not include any sensitive or confidential information such as API keys, passwords, credentials, personal data, or proprietary code in your query."
+          },
+          "libraryName": {
+            "type": "string",
+            "description": "Library name to search for and retrieve a Context7-compatible library ID. Use the official library name with proper punctuation \u2014 e.g., 'Next.js' instead of 'nextjs', 'Customer.io' instead of 'customerio', 'Three.js' instead of 'threejs'."
+          }
         },
-        "required": ["libraryName"]
+        "required": [
+          "query",
+          "libraryName"
+        ]
       }
     },
     {
-      "name": "get-library-docs",
-      "description": "Fetch documentation for a resolved Context7 library ID",
+      "name": "query-docs",
+      "description": "Use this whenever you write code that uses a library, framework, SDK, API, CLI tool, or cloud service, or answer a question about one, even when you are confident: your training data can be out of date. Skip it for general concepts, edits that use only the library APIs already in the user's code, and docs the user pasted. Retrieves up-to-date documentation and code examples from Context7.\n\nYou must call 'Resolve Context7 Library ID' tool first to obtain the exact Context7-compatible library ID required to use this tool, UNLESS the user explicitly provides a library ID in the format '/org/project' or '/org/project/version' in their query.\n\nDo not call this tool more than 3 times per question.\n\nIf you know the programming language the user is working in, pass it as `language` so the results match their setup.\n\nIf the user's project or question names a version of the library (package.json, a lockfile, \"Next.js 14\"), pass it as `version`. Context7 serves that version's documentation, or the closest version it has, and says which one it served.",
       "inputSchema": {
         "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
-          "context7CompatibleLibraryID": { "type": "string" }
+          "libraryId": {
+            "type": "string",
+            "description": "Exact Context7-compatible library ID (e.g., '/mongodb/docs', '/vercel/next.js', '/supabase/supabase') retrieved from 'resolve-library-id' or directly from user query in the format '/org/project' or '/org/project/version'."
+          },
+          "query": {
+            "type": "string",
+            "description": "What to look up in the library's documentation, scoped to a single concept. Be specific and include relevant details, but keep each query to one topic \u2014 if the user's question spans multiple distinct concepts, make a separate call per concept instead of combining them, unless the question is about how the concepts interact. Good: 'How to set up authentication with JWT in Express.js' or 'React useEffect cleanup function examples'. Bad (too vague): 'auth' or 'hooks'. Bad (too broad): 'routing and auth and caching in Next.js'. The query is sent to the Context7 API for processing. Do not include any sensitive or confidential information such as API keys, passwords, credentials, personal data, or proprietary code in your query."
+          },
+          "language": {
+            "description": "Programming language the user is writing code in, such as 'Python', 'TypeScript', 'Go', or 'C#'. Ranks code examples in that language first. Leave it out when the language is unknown or does not apply.",
+            "type": "string"
+          },
+          "version": {
+            "description": "Version of the library the user's project uses or the question names, as written there, such as '15.4.3', '^15.4.3' or '14'. Pass it here, not as a suffix of libraryId. Leave it out for the latest documentation.",
+            "type": "string"
+          }
         },
-        "required": ["context7CompatibleLibraryID"]
+        "required": [
+          "libraryId",
+          "query"
+        ]
       }
     }
   ],
@@ -95,9 +240,13 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "symbolName": { "type": "string" }
+          "symbolName": {
+            "type": "string"
+          }
         },
-        "required": ["symbolName"]
+        "required": [
+          "symbolName"
+        ]
       }
     },
     {
@@ -106,9 +255,13 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "symbolName": { "type": "string" }
+          "symbolName": {
+            "type": "string"
+          }
         },
-        "required": ["symbolName"]
+        "required": [
+          "symbolName"
+        ]
       }
     },
     {
@@ -117,11 +270,21 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "filePath": { "type": "string" },
-          "line": { "type": "integer" },
-          "column": { "type": "integer" }
+          "filePath": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer"
+          },
+          "column": {
+            "type": "integer"
+          }
         },
-        "required": ["filePath", "line", "column"]
+        "required": [
+          "filePath",
+          "line",
+          "column"
+        ]
       }
     },
     {
@@ -130,9 +293,13 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "filePath": { "type": "string" }
+          "filePath": {
+            "type": "string"
+          }
         },
-        "required": ["filePath"]
+        "required": [
+          "filePath"
+        ]
       }
     },
     {

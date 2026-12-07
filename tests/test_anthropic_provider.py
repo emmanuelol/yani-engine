@@ -257,6 +257,10 @@ async def test_all_four_create_chat_session_callers_pass_system_instruction(tmp_
         encoding="utf-8",
     )
     o4 = _make_orch()
+    monkeypatch.setattr(
+        "yani_engine.commands.audit_handler.run_pre_diff_plane_c_gate",
+        lambda *_a, **_kw: (False, '{"ok":true}'),
+    )
     await handle_audit(o4, [])
     assert o4.provider.create_chat_session.await_args.kwargs["system_instruction"] == "SYS_INST_TOKEN"
 

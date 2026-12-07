@@ -9,12 +9,12 @@
 | Phase | Title | Tasks | Status | Completed |
 |---|---|---|---|---|
 | **Phase 0** | Four-Plane ADR, Unified Policy Contract & Runtime MCP Guard | T1–T9 | Done | `9 / 9` |
-| **Phase 1** | Container Toolchain & Plane-C Dual-Mode Deterministic Gates | T10–T17 | Not Started | `0 / 8` |
+| **Phase 1** | Container Toolchain & Plane-C Dual-Mode Deterministic Gates | T10–T17 | Done | `8 / 8` |
 | **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Not Started | `0 / 4` |
 | **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Not Started | `0 / 6` |
 | **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Not Started | `0 / 4` |
 | **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Not Started | `0 / 4` |
-| **Total** | | **T1–T35** | **26%** | **`9 / 35`** |
+| **Total** | | **T1–T35** | **49%** | **`17 / 35`** |
 
 ### Quick Checklist
 
@@ -29,14 +29,14 @@
   - [x] Task 8: Wire `McpPolicyGuard` into `McpManager` with Span-Budget Classes
   - [x] Task 9: Extend `tests/test_mcp_circuit.py` with Full Policy & Live-Surface Regression Suite
 - **Phase 1:**
-  - [ ] Task 10: Bake Offline Toolchain, Pinned npm Servers & `difftastic` into Both Images (`C5`)
-  - [ ] Task 11: Vendor Pinned Offline SAST Ruleset
-  - [ ] Task 12: Implement Stdlib `_gate_core.py` Harness & Harness Unit Tests (`C1`, `C3`)
-  - [ ] Task 13: Implement Offline Scanner Runners & Scanner Unit Tests (`C3`)
-  - [ ] Task 14: Sync Parity Copy & Extend `tests/test_parity_gate.py`
-  - [ ] Task 15: Wire Plane-C Gates into Engine Audit & Lite Skill Scripts
-  - [ ] Task 16: Add Credential-Aware Socket Pre-Install Gate to `hook_bridge.py` (`C4`)
-  - [ ] Task 17: Complete Gate-Matrix Tests & Rebuild `claude-plugin/` Bundle
+  - [x] Task 10: Bake Offline Toolchain, Pinned npm Servers & `difftastic` into Both Images (`C5`)
+  - [x] Task 11: Vendor Pinned Offline SAST Ruleset
+  - [x] Task 12: Implement Stdlib `_gate_core.py` Harness & Harness Unit Tests (`C1`, `C3`)
+  - [x] Task 13: Implement Offline Scanner Runners & Scanner Unit Tests (`C3`)
+  - [x] Task 14: Sync Parity Copy & Extend `tests/test_parity_gate.py`
+  - [x] Task 15: Wire Plane-C Gates into Engine Audit & Lite Skill Scripts
+  - [x] Task 16: Add Credential-Aware Socket Pre-Install Gate to `hook_bridge.py` (`C4`)
+  - [x] Task 17: Complete Gate-Matrix Tests & Rebuild `claude-plugin/` Bundle
 - **Phase 2:**
   - [ ] Task 18: Bake `mcp-language-server` + Language Server & Author `profiles/lsp.mcp.json`
   - [ ] Task 19: Implement Canonical `SymbolRef` & Union Consensus in `planner.py`
@@ -201,7 +201,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 
 ### (C) Execution Action Plan
 
-### - [ ] Task 10: Bake Offline Toolchain, Pinned npm Servers & `difftastic` into Both Images (C5)
+### - [x] Task 10: Bake Offline Toolchain, Pinned npm Servers & `difftastic` into Both Images (C5)
 
 * **Target File:** `Dockerfile`, `Dockerfile.test`, `yani_engine/core/review_ui.py`, `.mcp.hashes.json`
 * **Location:** Tool install layers in `Dockerfile` and `Dockerfile.test`; diff renderer in `review_ui.py`; refreshed local hashes in `.mcp.hashes.json`
@@ -209,7 +209,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 * **Definition of Done (DoD):** `--network=none` container resolves `gitleaks`, `semgrep`, `trivy`, `difft`, `codegraph`, and `context7-mcp`, Trivy DB cache is populated, and `test_diff_gate_ui.py` passes.
 * **Validation Method:** `docker build -f Dockerfile.test -t yani-test . && docker run --rm --network=none yani-test sh -c "command -v gitleaks && command -v semgrep && command -v trivy && command -v difft && command -v codegraph && pytest tests/test_diff_gate_ui.py -v"`
 
-### - [ ] Task 11: Vendor Pinned Offline SAST Ruleset
+### - [x] Task 11: Vendor Pinned Offline SAST Ruleset
 
 * **Target File:** `policies/semgrep-rules.yml`
 * **Location:** New file
@@ -217,7 +217,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 * **Definition of Done (DoD):** `semgrep scan --metrics=off --config policies/semgrep-rules.yml` completes with exit 0/1 under `--network=none` with zero outbound network calls.
 * **Validation Method:** `docker run --rm --network=none yani-test semgrep scan --metrics=off --config policies/semgrep-rules.yml --json --quiet yani_engine/core/mcp_policy.py`
 
-### - [ ] Task 12: Implement Stdlib `_gate_core.py` Harness & Harness Unit Tests (C1, C3)
+### - [x] Task 12: Implement Stdlib `_gate_core.py` Harness & Harness Unit Tests (C1, C3)
 
 * **Target File:** `yani_engine/core/_gate_core.py`, `tests/test_diff_audit.py`
 * **Location:** New module `_gate_core.py`; append harness unit tests to existing `tests/test_diff_audit.py`
@@ -225,7 +225,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 * **Definition of Done (DoD):** Zero third-party imports; valid JSON ≤1,200 chars at 500 synthetic findings; timeouts/bad JSON/missing `tomllib` all yield fail-closed `blocking=True` verdicts.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_diff_audit.py -k "shrink or timeout or import_guard" -v`
 
-### - [ ] Task 13: Implement Offline Scanner Runners & Scanner Unit Tests (C3)
+### - [x] Task 13: Implement Offline Scanner Runners & Scanner Unit Tests (C3)
 
 * **Target File:** `yani_engine/core/_gate_core.py`, `tests/test_diff_audit.py`
 * **Location:** `run_gitleaks()`, `run_semgrep()`, `run_trivy()` in `_gate_core.py`; append scanner tests to existing `tests/test_diff_audit.py`
@@ -233,7 +233,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 * **Definition of Done (DoD):** All three runners succeed under `--network=none`, gitleaks artifacts contain zero plaintext secrets, and `.yani/` worktrees do not inflate finding counts.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_diff_audit.py -k "redact or exclude or offline" -v`
 
-### - [ ] Task 14: Sync Parity Copy & Extend `tests/test_parity_gate.py`
+### - [x] Task 14: Sync Parity Copy & Extend `tests/test_parity_gate.py`
 
 * **Target File:** `skills/yani-skill/scripts/_gate_core.py`, `tests/test_parity_gate.py`
 * **Location:** New parity copy; extend existing `tests/test_parity_gate.py`
@@ -241,7 +241,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 * **Definition of Done (DoD):** SHA-256 digests match identically, AST scan confirms stdlib-only imports, and a 1-byte mutation fails `test_parity_gate.py`.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_parity_gate.py -v`
 
-### - [ ] Task 15: Wire Plane-C Gates into Engine Audit & Lite Skill Scripts
+### - [x] Task 15: Wire Plane-C Gates into Engine Audit & Lite Skill Scripts
 
 * **Target File:** `yani_engine/commands/audit_handler.py`, `skills/yani-skill/scripts/diff_audit.py`, `skills/yani-skill/scripts/verify_evidence.py`
 * **Location:** Pre-Diff-Gate audit sequence in `audit_handler.py`; `main()` entrypoints in `diff_audit.py` and `verify_evidence.py`
@@ -249,7 +249,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 * **Definition of Done (DoD):** Engine audit and lite `diff_audit.py` emit structurally identical JSON verdicts on the same fixture repo and deterministically block Diff-Gate on any blocking gate result.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_diff_audit.py tests/test_lite_scripts.py tests/test_command_handlers.py -v`
 
-### - [ ] Task 16: Add Credential-Aware Socket Pre-Install Gate to `hook_bridge.py` (C4)
+### - [x] Task 16: Add Credential-Aware Socket Pre-Install Gate to `hook_bridge.py` (C4)
 
 * **Target File:** `skills/yani-skill/scripts/hook_bridge.py`, `hooks/hooks.json`, `tests/test_hook_bridge.py`
 * **Location:** `PreToolUse`/`BeforeTool` bash interceptor in `hook_bridge.py`; matcher in `hooks/hooks.json`; append tests to existing `tests/test_hook_bridge.py`
@@ -257,7 +257,7 @@ Phase 1 installs the offline deterministic toolchain into `Dockerfile` / `Docker
 * **Definition of Done (DoD):** Low-score packages block pre-shell, keyless hosts without a Socket token record `skipped_policy` without deadlocking, and all new hook tests pass.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_hook_bridge.py -v`
 
-### - [ ] Task 17: Complete Gate-Matrix Tests & Rebuild `claude-plugin/` Bundle
+### - [x] Task 17: Complete Gate-Matrix Tests & Rebuild `claude-plugin/` Bundle
 
 * **Target File:** `tests/test_diff_audit.py`, `claude-plugin/` (via `scripts/build_claude_bundle.py`)
 * **Location:** Append full matrix assertions to existing `tests/test_diff_audit.py`; bundle rebuild

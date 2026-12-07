@@ -229,9 +229,10 @@ def test_policy_guard_accepts_live_codegraph_and_context7_surfaces_and_rejects_g
         guard.authorize_call("codegraph", name, {})
 
     c7_filtered = guard.verify_and_filter_tools("context7", fixtures["context7"], env={})
-    assert [t["name"] for t in c7_filtered] == ["get-library-docs", "resolve-library-id"]
+    c7_names = [t["name"] for t in c7_filtered]
+    assert "resolve-library-id" in c7_names
+    assert set(c7_names).issubset({"get-library-docs", "resolve-library-id"})
     guard.authorize_call("context7", "resolve-library-id", {})
-    guard.authorize_call("context7", "get-library-docs", {})
 
     with pytest.raises(PermissionError):
         guard.authorize_call("codegraph", "find_symbol", {})

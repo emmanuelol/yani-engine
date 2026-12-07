@@ -6,6 +6,13 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import _gate_core
 
 
 def _norm_rel_path(path: str) -> str:
@@ -37,6 +44,15 @@ def detect_base_branch() -> str | None:
 
 def main() -> int:
     raw_args = sys.argv[1:]
+    if "--plane-c" in raw_args:
+        files_arg = [a for a in raw_args if a != "--plane-c" and not a.startswith("-")]
+        results = _gate_core.run_plane_c_gates(
+            Path.cwd(),
+            files=files_arg or None,
+        )
+        print(_gate_core.format_bounded_digest(results))
+        return 2 if any(r.blocking for r in results) else 0
+
     base_branch: str | None = None
     declared_list: list[str] = []
     expected_list: list[str] = []
