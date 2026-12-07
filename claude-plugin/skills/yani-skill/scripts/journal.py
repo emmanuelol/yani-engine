@@ -494,6 +494,35 @@ def append_event(
             os.close(fd)
         if critical and is_new_file:
             _fsync_dir(jdir)
+        if not session_id.startswith("S-hook-") and event in (
+            "heartbeat",
+            "task_started",
+            "session_start",
+            "pause",
+            "llm_turn",
+        ):
+            try:
+                idx = _load_or_rebuild_index_unlocked(jdir)
+                e = idx["sessions"].setdefault(
+                    session_id,
+                    {
+                        "session_id": session_id,
+                        "status": "active",
+                        "started_at": record["ts"],
+                    },
+                )
+                e["last_ts"] = record["ts"]
+                e["last_seq"] = record["seq"]
+                for k in ("host", "mode", "pid", "hostname", "plan_hash", "git_head", "branch", "next_scope"):
+                    if k in clean_data and clean_data[k] is not None:
+                        e[k] = clean_data[k]
+                if event == "pause":
+                    e["status"] = "paused"
+                elif event in ("session_start", "task_started"):
+                    e["status"] = "active"
+                atomic_write_json(jdir / "index.json", idx)
+            except OSError:
+                pass
         return record
 
 

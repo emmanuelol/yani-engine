@@ -339,3 +339,25 @@ def test_evict_blobs_lru_warns_when_all_remaining_protected(tmp_path, capsys):
     captured = capsys.readouterr()
     assert p1.exists()
     assert "warning" in captured.err.lower() or "protected" in captured.err.lower()
+
+
+def test_heartbeat_advances_staleness_clock(tmp_path):
+    import socket
+    from datetime import datetime, timedelta, timezone
+    import journal  # type: ignore
+
+    host = socket.gethostname()
+    journal.append_event(tmp_path, "S-hb-std", "session_start", {"pid": os.getpid(), "hostname": host}, critical=True)
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=1000)).isoformat()
+    journal.update_index(
+        tmp_path,
+        lambda idx: idx["sessions"]["S-hb-std"].update(
+            {"last_ts": stale_ts, "status": "active", "pid": os.getpid(), "hostname": host}
+        ),
+    )
+    stale_entry = journal.read_index(tmp_path)["sessions"]["S-hb-std"]
+    assert journal.detect_session_status(stale_entry) == "interrupted"
+
+    journal.append_event(tmp_path, "S-hb-std", "heartbeat", {"attempt": 1}, critical=False)
+    fresh_entry = journal.read_index(tmp_path)["sessions"]["S-hb-std"]
+    assert journal.detect_session_status(fresh_entry) == "active"

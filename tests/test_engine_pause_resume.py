@@ -455,3 +455,26 @@ async def test_telemetry_bind_journal_session_does_not_duplicate_domain_events(t
         assert not [e for e in events if e["event"] in ("task_started", "tool_call", "task_completed")]
     finally:
         bind_journal_session(None, None)
+
+
+@pytest.mark.asyncio
+async def test_async_heartbeat_advances_staleness_clock(tmp_path):
+    import socket
+    from datetime import datetime, timedelta, timezone
+
+    host = socket.gethostname()
+    j = AsyncSessionJournal(tmp_path)
+    await j.append_event("S-hb-int", "session_start", {"pid": os.getpid(), "hostname": host}, critical=True)
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=1000)).isoformat()
+    await j.update_index(
+        lambda idx: idx["sessions"]["S-hb-int"].update(
+            {"last_ts": stale_ts, "status": "active", "pid": os.getpid(), "hostname": host}
+        )
+    )
+    stale_entry = (await j.read_index())["sessions"]["S-hb-int"]
+    assert j.detect_session_status(stale_entry) == "interrupted"
+
+    j.enqueue_event("S-hb-int", "heartbeat", {"attempt": 1})
+    await j.flush()
+    entry = (await j.read_index())["sessions"]["S-hb-int"]
+    assert j.detect_session_status(entry) == "active"
