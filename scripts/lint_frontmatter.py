@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+STANDALONE_SKILLS_WITHOUT_INSTRUCTIONS = {"yani-skill", "generate-demo"}
 
 
 def _extract_frontmatter(path: Path) -> str | None:
@@ -42,12 +43,18 @@ def lint_files(paths: list[Path]) -> list[str]:
             val = data.get(key)
             if not isinstance(val, str) or not val.strip():
                 errors.append(f"{path}: missing non-empty '{key}' in frontmatter")
-        if path.name == "SKILL.md" and isinstance(data.get("name"), str):
-            skill_name = data["name"].strip()
-            if skill_name and skill_name != path.parent.name:
-                errors.append(
-                    f"{path}: frontmatter 'name' ({skill_name!r}) must match directory ({path.parent.name!r})"
-                )
+        if path.name == "SKILL.md":
+            if isinstance(data.get("name"), str):
+                skill_name = data["name"].strip()
+                if skill_name and skill_name != path.parent.name:
+                    errors.append(
+                        f"{path}: frontmatter 'name' ({skill_name!r}) must match directory ({path.parent.name!r})"
+                    )
+            if path.parent.name not in STANDALONE_SKILLS_WITHOUT_INSTRUCTIONS:
+                if not (path.parent / "INSTRUCTIONS.md").is_file():
+                    errors.append(
+                        f"{path}: missing INSTRUCTIONS.md for non-exempt skill '{path.parent.name}'"
+                    )
     return errors
 
 
