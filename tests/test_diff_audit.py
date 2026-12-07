@@ -157,11 +157,46 @@ def test_gate_core_import_guard_fail_closed_when_tomllib_missing(tmp_path, monke
     assert res.note == "python>=3.11 required"
 
 
-def test_gate_core_gitleaks_redact_and_exclude_offline(tmp_path):
+def _install_scanner_fallback_if_missing(monkeypatch, gc, *, fake_secret: str = "") -> None:
+    """Use real scanner binaries in yani-test; fall back to realistic CLI JSON on host CI."""
+    if all(gc.shutil.which(b) is not None for b in ("gitleaks", "semgrep", "trivy")):
+        return
+
+    monkeypatch.setattr(gc.shutil, "which", lambda b: f"/usr/bin/{b}")
+
+    def _fake_run(cmd, **_kwargs):
+        class _Proc:
+            def __init__(self, rc: int, out: str):
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = ""
+
+        exe = Path(cmd[0]).name
+        if exe == "gitleaks":
+            findings = [
+                {"File": "leak.py", "Secret": fake_secret, "RuleID": "gcp-api-key"},
+                {"File": ".yani/shadow_1/dup_leak.py", "Secret": fake_secret, "RuleID": "gcp-api-key"},
+            ]
+            return _Proc(1, json.dumps(findings))
+        if exe == "semgrep":
+            results = [
+                {"path": "bad.py", "check_id": "yani-python-subprocess-shell-true"},
+                {"path": ".yani/shadow_1/bad.py", "check_id": "yani-python-subprocess-shell-true"},
+            ]
+            return _Proc(1, json.dumps({"results": results}))
+        if exe == "trivy":
+            return _Proc(0, json.dumps({"Results": []}))
+        return _Proc(0, "")
+
+    monkeypatch.setattr(gc.subprocess, "run", _fake_run)
+
+
+def test_gate_core_gitleaks_redact_and_exclude_offline(tmp_path, monkeypatch):
     from yani_engine.core import _gate_core as gc
 
     _init_git_repo(tmp_path, branch="dev")
     fake_secret = "AIza" + "SyDummySecretValueForTesting1234567"
+    _install_scanner_fallback_if_missing(monkeypatch, gc, fake_secret=fake_secret)
     (tmp_path / "leak.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
     subprocess.run(["git", "add", "leak.py"], cwd=tmp_path, check=True, capture_output=True)
 
@@ -179,10 +214,11 @@ def test_gate_core_gitleaks_redact_and_exclude_offline(tmp_path):
     assert fake_secret not in artifact_text
 
 
-def test_gate_core_semgrep_and_trivy_exclude_and_offline(tmp_path):
+def test_gate_core_semgrep_and_trivy_exclude_and_offline(tmp_path, monkeypatch):
     from yani_engine.core import _gate_core as gc
 
     _init_git_repo(tmp_path, branch="dev")
+    _install_scanner_fallback_if_missing(monkeypatch, gc)
     (tmp_path / "bad.py").write_text("import subprocess\nsubprocess.run('ls', shell=True)\n", encoding="utf-8")
     shadow = tmp_path / ".yani" / "shadow_1"
     shadow.mkdir(parents=True)
@@ -232,11 +268,12 @@ block_on_missing_tool = true
         assert res_disabled.blocking is False
 
 
-def test_gate_core_gitleaks_dir_mode_excludes_yani_shadow(tmp_path):
+def test_gate_core_gitleaks_dir_mode_excludes_yani_shadow(tmp_path, monkeypatch):
     from yani_engine.core import _gate_core as gc
 
     _init_git_repo(tmp_path, branch="dev")
     fake_secret = "AIza" + "SyDummySecretValueForTesting1234567"
+    _install_scanner_fallback_if_missing(monkeypatch, gc, fake_secret=fake_secret)
     (tmp_path / "leak.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
     shadow = tmp_path / ".yani" / "shadow_1"
     shadow.mkdir(parents=True)
@@ -249,8 +286,10 @@ def test_gate_core_gitleaks_dir_mode_excludes_yani_shadow(tmp_path):
     assert not str(res.findings[0].get("File", "")).startswith(".yani/")
 
 
-def test_gate_core_fail_open_policy_does_not_block_on_failed(tmp_path):
+def test_gate_core_fail_open_policy_does_not_block_on_failed(tmp_path, monkeypatch):
     from yani_engine.core import _gate_core as gc
+
+    _install_scanner_fallback_if_missing(monkeypatch, gc)
 
     (tmp_path / "policies").mkdir()
     (tmp_path / "policies" / "yani-safety.toml").write_text(
