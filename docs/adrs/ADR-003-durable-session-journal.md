@@ -26,7 +26,7 @@ All runtime artifacts live under `.yani/journal/` (gitignored via `.yani/`):
 - `.yani/journal/archive/`: Rotated closed/stale session `.jsonl` files.
 
 ### 2. Single Core Mirror & Cooperative OS-Level Locking
-Both the autonomous engine (`yani_engine/core/journal.py`, thin async facade) and the lite plane (`skills/yani-skill/scripts/journal.py` and `claude-plugin/skills/yani-skill/scripts/journal.py`) share a single stdlib-only core (`yani_engine/core/_journal_core.py`, enforced byte-exact by `scripts/check_deps_parity.py` and `scripts/build_claude_bundle.py --check`). Both planes MUST acquire an exclusive lock on `.yani/journal/.lock` before mutating `index.json`, `plan.json`, or appending to `<session_id>.jsonl`:
+Both the autonomous engine (`yani_engine/core/journal.py`, thin async facade) and the lite plane (`skills/yani-skill/scripts/journal.py` and `claude-plugin/skills/yani-skill/scripts/journal.py`) share a single stdlib-only core (`yani_engine/core/_journal_core.py`, enforced byte-exact via three-way SHA-256 parity in `scripts/check_deps_parity.py`, `tests/test_adr_contracts.py`, and `scripts/build_claude_bundle.py --check`). Both planes MUST acquire an exclusive lock on `.yani/journal/.lock` before mutating `index.json`, `plan.json`, or appending to `<session_id>.jsonl`:
 - **POSIX**: `fcntl.flock(fd, fcntl.LOCK_EX)`
 - **Windows fallback**: `msvcrt.locking(fd, msvcrt.LK_LOCK, 1)`
 - No split-brain lock files or RAM-only mutexes may substitute for `.yani/journal/.lock`.

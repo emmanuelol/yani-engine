@@ -1,0 +1,8 @@
+{
+  "name": "update-docs",
+  "description": "Inspect git changes and CodeGraph AST symbols to synchronize repository documentation with codebase state.",
+  "execute": {
+    "command": "./run_yani.sh",
+    "args": ["update-docs"]
+  }
+}
