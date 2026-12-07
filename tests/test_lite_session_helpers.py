@@ -216,3 +216,82 @@ def test_save_plan_concurrent_writes_preserve_valid_journal(tmp_path):
     idx_data = json.loads((tmp_path / ".yani" / "journal" / "index.json").read_text(encoding="utf-8"))
     for i in range(4):
         assert f"S-conc-{i}" in idx_data["sessions"]
+
+
+def test_save_plan_enforces_journal_permissions_last_seq_and_dot_slash_overlap(tmp_path):
+    import stat
+
+    _init_git_repo(tmp_path)
+    overlap_plan = {
+        "tasks": [
+            {"id": "T-01", "files_touched": ["src/a.py"], "verification": {"command": "pytest -q"}},
+            {"id": "T-02", "files_touched": ["./src/a.py"], "verification": {"command": "pytest -q"}},
+        ]
+    }
+    r_ov = subprocess.run(
+        [sys.executable, str(SAVE_PLAN), "--cwd", str(tmp_path)],
+        input=json.dumps(overlap_plan),
+        text=True,
+        capture_output=True,
+    )
+    assert r_ov.returncode == 1
+    assert any("Solapamiento" in e for e in json.loads(r_ov.stdout)["errors"])
+
+    valid_plan = {
+        "tasks": [
+            {"id": "T-01", "files_touched": ["src/a.py"], "verification": {"command": "pytest -q"}}
+        ]
+    }
+    for _ in range(2):
+        r_ok = subprocess.run(
+            [sys.executable, str(SAVE_PLAN), "--cwd", str(tmp_path), "--session-id", "S-seq-1"],
+            input=json.dumps(valid_plan),
+            text=True,
+            capture_output=True,
+        )
+        assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+
+    assert stat.S_IMODE((tmp_path / ".yani" / "journal").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / ".yani" / "journal" / "plan.json").stat().st_mode) == 0o600
+    idx_data = json.loads((tmp_path / ".yani" / "journal" / "index.json").read_text(encoding="utf-8"))
+    assert idx_data["sessions"]["S-seq-1"]["last_seq"] == 2
+
+
+def test_resume_session_reconciles_memory_md_and_normalizes_dot_slash(tmp_path):
+    _init_git_repo(tmp_path)
+    plan = {
+        "tasks": [
+            {"id": "T-01", "files_touched": ["./src/app.py"], "verification": {"command": "pytest -q"}}
+        ]
+    }
+    r_save = subprocess.run(
+        [sys.executable, str(SAVE_PLAN), "--cwd", str(tmp_path), "--session-id", "S-mem-1"],
+        input=json.dumps(plan),
+        text=True,
+        capture_output=True,
+    )
+    assert r_save.returncode == 0
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "memory.md").write_text(
+        "## Task Registry\n"
+        "| Task ID | Title | Type | Status | Owner | Depends On | Session | Checkpoint |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| T-001 | Build API | change | in_progress | — | none | S-mem-1 | none |\n",
+        encoding="utf-8",
+    )
+
+    r_res = subprocess.run(
+        [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path), "--session-id", "S-mem-1"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_res.returncode == 0, r_res.stdout + r_res.stderr
+    out = json.loads(r_res.stdout)
+    assert "src/app.py" in out["dirty_in_plan"]
+    assert "plan.json" not in out["dirty_outside_plan"]
+    assert "memory.md" not in out["dirty_outside_plan"]
+    assert out["memory_summary"]["present"] is True
+    assert out["memory_summary"]["counts"]["in_progress"] == 1
+    assert "T-001" in out["memory_summary"]["active_tasks"]

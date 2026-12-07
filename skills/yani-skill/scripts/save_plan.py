@@ -22,6 +22,13 @@ if str(HERE) not in sys.path:
 import journal  # type: ignore
 
 
+def _norm_rel_path(raw: str) -> str:
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 def _validate_plan(plan: Any) -> list[str]:
     if not isinstance(plan, dict):
         return ["El plan raíz debe ser un objeto JSON"]
@@ -50,7 +57,7 @@ def _validate_plan(plan: Any) -> list[str]:
                 if not isinstance(f, str) or not f.strip():
                     errors.append(f"Tarea {label}: ruta inválida en 'files_touched'")
                     continue
-                norm = f.strip()
+                norm = _norm_rel_path(f)
                 if norm in seen:
                     errors.append(f"Solapamiento en '{norm}'")
                 seen.add(norm)
@@ -118,17 +125,16 @@ def main() -> int:
     plan_hash = hashlib.sha256(canonical).hexdigest()
     formatted = (json.dumps(plan, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    # Atomic write of workspace plan.json (0o644) and .yani/journal/plan.json (0o600)
+    # Atomic write of workspace plan.json (0o644) and .yani/journal/plan.json (0o600 under lock)
     journal.atomic_write_bytes(cwd / "plan.json", formatted, mode=0o644)
-    jdir = journal.journal_dir(cwd)
-    jdir.mkdir(parents=True, exist_ok=True)
-    journal.atomic_write_bytes(jdir / "plan.json", formatted, mode=0o600)
+    with journal.journal_lock(cwd) as jdir:
+        journal.atomic_write_bytes(jdir / "plan.json", formatted, mode=0o600)
 
     sid = args.session_id or f"S-lite-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     git_head, branch = _git_info(cwd)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    journal.append_event(
+    ev = journal.append_event(
         cwd,
         sid,
         "plan_created",
@@ -159,7 +165,7 @@ def main() -> int:
                 "hostname": socket.gethostname(),
                 "started_at": sess.get("started_at") or now_iso,
                 "last_ts": now_iso,
-                "last_seq": max(int(sess.get("last_seq") or 0), 1),
+                "last_seq": max(int(sess.get("last_seq") or 0), int(ev["seq"])),
                 "last_phase": "plan",
                 "plan_hash": plan_hash,
                 "git_head": git_head,

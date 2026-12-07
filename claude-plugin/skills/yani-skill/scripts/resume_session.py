@@ -21,6 +21,40 @@ if str(HERE) not in sys.path:
 import journal  # type: ignore
 
 
+def _norm_rel_path(raw: str) -> str:
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_bootstrap_artifact(path: str) -> bool:
+    norm = _norm_rel_path(path)
+    return norm in {"plan.json", "memory.md", "memory.md.lock"} or norm.startswith(".yani/")
+
+
+def _summarize_memory_md(cwd: Path) -> dict[str, Any]:
+    mem_path = cwd / "memory.md"
+    if not mem_path.is_file():
+        return {"present": False, "counts": {}, "active_tasks": []}
+    counts: dict[str, int] = {}
+    active_tasks: list[str] = []
+    try:
+        for line in mem_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("|") or stripped.startswith("| Task ID") or stripped.startswith("|---"):
+                continue
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) >= 4 and cells[0].startswith("T-"):
+                status = cells[3].lower()
+                counts[status] = counts.get(status, 0) + 1
+                if status in ("in_progress", "pending", "interrupted", "awaiting-review"):
+                    active_tasks.append(cells[0])
+    except OSError:
+        return {"present": True, "counts": {}, "active_tasks": []}
+    return {"present": True, "counts": counts, "active_tasks": active_tasks}
+
+
 def _inspect_git(cwd: Path) -> dict[str, Any]:
     head: str | None = None
     branch: str | None = None
@@ -43,7 +77,7 @@ def _inspect_git(cwd: Path) -> dict[str, Any]:
         if r_br.returncode == 0:
             branch = r_br.stdout.strip() or None
         r_st = subprocess.run(
-            ["git", "-C", str(cwd), "status", "--porcelain", "-uall"],
+            ["git", "-c", "core.quotepath=false", "-C", str(cwd), "status", "--porcelain", "-uall"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -77,7 +111,7 @@ def _load_plan_files(cwd: Path) -> set[str]:
                     if isinstance(t, dict) and isinstance(t.get("files_touched"), list):
                         for f in t["files_touched"]:
                             if isinstance(f, str) and f.strip():
-                                files.add(f.strip())
+                                files.add(_norm_rel_path(f))
                 return files
             except Exception:
                 pass
@@ -191,9 +225,12 @@ def _handle_resume(cwd: Path, sid: str | None) -> dict[str, Any]:
     branch_changed = bool(saved_branch and live_git["branch"] and saved_branch != live_git["branch"])
 
     allowed_files = _load_plan_files(cwd)
-    dirty_files = live_git["dirty_files"]
+    dirty_files = [_norm_rel_path(f) for f in live_git["dirty_files"]]
     dirty_in_plan = sorted(f for f in dirty_files if f in allowed_files)
-    dirty_outside_plan = sorted(f for f in dirty_files if f not in allowed_files and not f.startswith(".yani/"))
+    dirty_outside_plan = sorted(
+        f for f in dirty_files if f not in allowed_files and not _is_bootstrap_artifact(f)
+    )
+    memory_summary = _summarize_memory_md(cwd)
 
     return {
         "ok": True,
@@ -206,6 +243,7 @@ def _handle_resume(cwd: Path, sid: str | None) -> dict[str, Any]:
         "last_phase": last_phase,
         "next_scope": next_scope,
         "plan_hash": entry.get("plan_hash"),
+        "memory_summary": memory_summary,
         "git_drift": {
             "detected": head_changed or branch_changed,
             "head_changed": head_changed,
@@ -236,6 +274,11 @@ def _format_md(res: dict[str, Any]) -> str:
         f"- **Dirty In Plan**: {', '.join(res.get('dirty_in_plan') or []) or 'none'}",
         f"- **Dirty Outside Plan**: {', '.join(res.get('dirty_outside_plan') or []) or 'none'}",
     ]
+    mem = res.get("memory_summary") or {}
+    if mem.get("present"):
+        lines.append(
+            f"- **memory.md**: active_tasks={', '.join(mem.get('active_tasks') or []) or 'none'}, counts={mem.get('counts') or {}}"
+        )
     return "\n".join(lines)
 
 
