@@ -193,3 +193,15 @@ async def test_agent_runner_telemetry_integration():
     assert llm_spans[0].attributes["llm.model"] == "gemini-3.6-flash"
     assert llm_spans[0].attributes["llm.retries"] == 0
 
+
+def test_consensus_disagreement_counter_increments():
+    from yani_engine.core.telemetry import (
+        get_consensus_disagreement_total,
+        record_consensus_disagreement,
+    )
+
+    init_telemetry(service_name="test-consensus", enable_telemetry=True)
+    before = get_consensus_disagreement_total()
+    after = record_consensus_disagreement(3)
+    assert after == before + 3
+

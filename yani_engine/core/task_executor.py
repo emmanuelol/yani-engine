@@ -25,32 +25,306 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import datetime
 import hashlib
+import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import time
 import uuid
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from yani_engine.core.config import config
-from yani_engine.core.telemetry import bind_journal_session
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
+from yani_engine.core.mcp_policy import (
+    DEFAULT_SPAN_BUDGETS_MS,
+    McpPolicyGuard,
+    SpanBudgetClass,
+)
+from yani_engine.core.sandbox import execute_bash
 from yani_engine.core.state import (
     ASTMemoryMapper,
     append_session_log_row,
     flush_task_registry,
+    read_file,
     update_task_registry_row,
 )
-from yani_engine.core.sandbox import execute_bash
-from yani_engine.core.state import read_file
+from yani_engine.core.telemetry import bind_journal_session
 from yani_engine.core.types import BudgetExhaustedException
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
+
+
+def _format_fn_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
+    """Canonical signature tuple for a Python function or method."""
+    kind = "async" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    posonly = tuple(f"{a.arg}/" for a in node.args.posonlyargs)
+    args = tuple(a.arg for a in node.args.args)
+    vararg = (f"*{node.args.vararg.arg}",) if node.args.vararg else ()
+    kwonly = tuple(f"{a.arg}*" for a in node.args.kwonlyargs)
+    kwarg = (f"**{node.args.kwarg.arg}",) if node.args.kwarg else ()
+    defaults = tuple(f"={ast.unparse(d)}" for d in node.args.defaults)
+    kw_defaults = tuple(
+        f"kw={ast.unparse(d) if d is not None else 'REQUIRED'}" for d in node.args.kw_defaults
+    )
+    ret = ast.unparse(node.returns) if node.returns is not None else ""
+    return (kind, *posonly, *args, *vararg, *kwonly, *kwarg, *defaults, *kw_defaults, f"->{ret}")
+
+
+def extract_exported_signatures(source_text: str) -> dict[str, tuple[str, ...]]:
+    """Extract top-level non-private Python function and class method signatures."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return {}
+    sigs: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+            sigs[node.name] = _format_fn_sig(node)
+        elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            methods: list[str] = []
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and not child.name.startswith("_"):
+                    methods.append(child.name)
+                    sigs[f"{node.name}.{child.name}"] = _format_fn_sig(child)
+            sigs[node.name] = tuple(methods)
+    return sigs
+
+
+def compute_export_changed(pre_sources: dict[str, str], post_sources: dict[str, str]) -> bool:
+    """Return True iff any edited file's exported AST signatures changed."""
+    for path in set(pre_sources) | set(post_sources):
+        if extract_exported_signatures(pre_sources.get(path, "")) != extract_exported_signatures(
+            post_sources.get(path, "")
+        ):
+            return True
+    return False
+
+
+def build_diagnostics_scope(
+    edited_files: set[str],
+    direct_dependents: set[str],
+    transitive_dependents: set[str],
+    *,
+    export_changed: bool,
+) -> list[str]:
+    """Scope diagnostics to edited + 1-hop dependents, escalating only on export_changed."""
+    scope = set(edited_files) | set(direct_dependents)
+    if export_changed:
+        scope |= set(transitive_dependents)
+    return sorted(scope)
+
+
+def format_diagnostics_digest(diagnostics: list[dict[str, Any]], *, max_chars: int = 1600) -> str:
+    """Format diagnostics as file:line:code:message strictly <= max_chars."""
+    lines: list[str] = []
+    for d in diagnostics:
+        file_p = str(d.get("file") or d.get("path") or "<unknown>")
+        line_no = int(d.get("line", 1))
+        code = str(d.get("code") or "LSP")
+        msg = str(d.get("message") or "").replace("\n", " ").strip()
+        lines.append(f"{file_p}:{line_no}:{code}:{msg}")
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    return joined[: max(max_chars - 3, 0)] + "..."
+
+
+async def run_scoped_diagnostics_sweep(
+    orchestrator: Any,
+    *,
+    edited_files: set[str],
+    direct_dependents: set[str],
+    transitive_dependents: set[str],
+    pre_sources: dict[str, str],
+    post_sources: dict[str, str],
+    lsp_enabled: bool = True,
+) -> tuple[bool, str]:
+    """Run scoped post-edit LSP diagnostics under SpanBudgetClass.DIAGNOSTICS_SWEEP (30000ms)."""
+    export_changed = compute_export_changed(pre_sources, post_sources)
+    scope = build_diagnostics_scope(
+        edited_files,
+        direct_dependents,
+        transitive_dependents,
+        export_changed=export_changed,
+    )
+    if not lsp_enabled or not scope:
+        return False, ""
+
+    sessions = getattr(orchestrator, "mcp_sessions", {}) or {}
+    if "mcp_language_server" not in sessions:
+        raise RuntimeError("LSP diagnostics session unavailable (fail-closed)")
+
+    guard = getattr(orchestrator, "mcp_policy_guard", None) or McpPolicyGuard.from_repo(Path.cwd())
+    raw_budgets = getattr(guard, "_span_budgets_ms", None)
+    if isinstance(raw_budgets, dict) and SpanBudgetClass.DIAGNOSTICS_SWEEP.value in raw_budgets:
+        sweep_timeout_ms = float(raw_budgets[SpanBudgetClass.DIAGNOSTICS_SWEEP.value])
+    elif hasattr(guard, "timeout_ms_for"):
+        sweep_timeout_ms = float(guard.timeout_ms_for("mcp_language_server"))
+    else:
+        sweep_timeout_ms = float(DEFAULT_SPAN_BUDGETS_MS[SpanBudgetClass.DIAGNOSTICS_SWEEP.value])
+    sweep_timeout_s = max(sweep_timeout_ms / 1000.0, 0.01)
+    deadline = time.monotonic() + sweep_timeout_s
+
+    session = sessions["mcp_language_server"]
+    all_diags: list[dict[str, Any]] = []
+    for file_path in scope:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"LSP diagnostics sweep exceeded {sweep_timeout_s:.1f}s DIAGNOSTICS_SWEEP budget"
+            )
+        diag_args = {"filePath": file_path}
+        guard.authorize_call("mcp_language_server", "diagnostics", diag_args)
+        try:
+            res = await asyncio.wait_for(
+                session.call_tool("diagnostics", arguments=diag_args),
+                timeout=remaining,
+            )
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"LSP diagnostics sweep timed out after {sweep_timeout_s:.1f}s on {file_path}"
+            ) from exc
+
+        raw_text = "\n".join(x.text for x in getattr(res, "content", []) if hasattr(x, "text"))
+        if not raw_text.strip():
+            continue
+        guard.bound_output("mcp_language_server", "diagnostics", raw_text)
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            lowered = raw_text.lower()
+            if "no diagnostics" in lowered or "0 errors" in lowered or "0 diagnostics" in lowered:
+                continue
+            all_diags.append(
+                {
+                    "file": file_path,
+                    "line": 1,
+                    "code": "LSP_RAW",
+                    "message": raw_text.strip()[:300],
+                }
+            )
+            continue
+        items = parsed if isinstance(parsed, list) else parsed.get("diagnostics", [])
+        for item in items or []:
+            if isinstance(item, dict):
+                item.setdefault("file", file_path)
+                all_diags.append(item)
+
+    if not all_diags:
+        return False, ""
+    return True, format_diagnostics_digest(all_diags, max_chars=1600)
+
+
+def _extract_task_outputs(t_block: str) -> set[str]:
+    m = re.search(r"- \*\*Outputs\*\*:\s*(.+)", t_block)
+    if not m:
+        return set()
+    raw = m.group(1).strip()
+    if not raw or raw.lower() == "none":
+        return set()
+    return {p.strip().strip("`") for p in raw.split(",") if p.strip() and p.strip().lower() != "none"}
+
+
+def _read_python_sources(paths: set[str]) -> dict[str, str]:
+    sources: dict[str, str] = {}
+    for rel in paths:
+        if not rel.endswith(".py"):
+            continue
+        p = Path(rel)
+        if p.is_file():
+            try:
+                sources[rel] = p.read_text(encoding="utf-8")
+            except OSError:
+                pass
+    return sources
+
+
+def _compute_import_dependents(edited_files: set[str], repo_root: Path) -> tuple[set[str], set[str]]:
+    """Compute 1-hop and 2-hop Python import dependents within repo_root."""
+    edited_mods = {
+        rel.replace("\\", "/").removesuffix(".py").replace("/", ".")
+        for rel in edited_files
+        if rel.endswith(".py")
+    }
+    if not edited_mods:
+        return set(), set()
+
+    imports_by_file: dict[str, set[str]] = {}
+    for py_file in repo_root.rglob("*.py"):
+        try:
+            rel = str(py_file.relative_to(repo_root)).replace("\\", "/")
+        except ValueError:
+            continue
+        if rel.startswith((".git/", ".venv/", "venv/", "__pycache__/", ".yani/")):
+            continue
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        except (SyntaxError, OSError):
+            continue
+        pkg_parts = rel.split("/")[:-1]
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    up = node.level - 1
+                    base_parts = pkg_parts[: max(len(pkg_parts) - up, 0)]
+                    if node.module:
+                        mods.add(".".join([*base_parts, node.module]))
+                    else:
+                        for alias in node.names:
+                            mods.add(".".join([*base_parts, alias.name]))
+                elif node.module:
+                    mods.add(node.module)
+        imports_by_file[rel] = mods
+
+    direct: set[str] = set()
+    for rel, mods in imports_by_file.items():
+        if rel in edited_files:
+            continue
+        if any(em == m or em.endswith(f".{m}") or m.startswith(f"{em}.") for em in edited_mods for m in mods):
+            direct.add(rel)
+
+    direct_mods = {d.removesuffix(".py").replace("/", ".") for d in direct}
+    transitive: set[str] = set()
+    for rel, mods in imports_by_file.items():
+        if rel in edited_files or rel in direct:
+            continue
+        if any(dm == m or dm.endswith(f".{m}") or m.startswith(f"{dm}.") for dm in direct_mods for m in mods):
+            transitive.add(rel)
+
+    return direct, transitive
+
+
+async def _collect_git_edited_files() -> set[str]:
+    try:
+        res = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "diff", "--name-only", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            res = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "diff", "--name-only"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        return {line.strip() for line in res.stdout.splitlines() if line.strip()}
+    except (OSError, subprocess.SubprocessError):
+        return set()
 
 
 class TaskExecutor:
@@ -312,7 +586,9 @@ Mandatory rules:
                         "Sandbox validation failed. Test output indicated errors or missing files."
                     )
             else:
-                # Snapshot untracked files before LLM loop (non-blocking)
+                # Snapshot pre-edit sources and untracked files before LLM loop
+                task_outputs = _extract_task_outputs(t_block) if start_idx != -1 else set()
+                pre_sources = _read_python_sources(task_outputs)
                 try:
                     pre_untracked = set(
                         (
@@ -338,6 +614,50 @@ Mandatory rules:
                     session_id=session_id,
                 )
                 o.budget_manager.check_and_harvest()
+
+                lsp_active = bool(getattr(o, "lsp_enabled", False)) or (
+                    "mcp_language_server" in (getattr(o, "mcp_sessions", {}) or {})
+                )
+                if lsp_active:
+                    git_modified = await _collect_git_edited_files()
+                    edited_files = {p for p in (task_outputs | git_modified) if p}
+                    post_sources = _read_python_sources(edited_files)
+                    direct_deps, transitive_deps = _compute_import_dependents(edited_files, Path.cwd())
+                    has_diag_err, diag_digest = await run_scoped_diagnostics_sweep(
+                        o,
+                        edited_files=edited_files,
+                        direct_dependents=direct_deps,
+                        transitive_dependents=transitive_deps,
+                        pre_sources=pre_sources,
+                        post_sources=post_sources,
+                        lsp_enabled=True,
+                    )
+                    if has_diag_err:
+                        response = await o.agent_runner._run_with_tools(
+                            chat_session,
+                            f"Post-edit LSP diagnostics failed. Fix these issues before tests:\n{diag_digest}",
+                            active_provider,
+                            task_id=task_id,
+                            max_iterations=min(max_iters, 5),
+                            worker_id=worker_id,
+                            session_id=session_id,
+                        )
+                        o.budget_manager.check_and_harvest()
+                        git_modified = await _collect_git_edited_files()
+                        edited_files = {p for p in (task_outputs | git_modified) if p}
+                        post_sources = _read_python_sources(edited_files)
+                        direct_deps, transitive_deps = _compute_import_dependents(edited_files, Path.cwd())
+                        has_diag_err, diag_digest = await run_scoped_diagnostics_sweep(
+                            o,
+                            edited_files=edited_files,
+                            direct_dependents=direct_deps,
+                            transitive_dependents=transitive_deps,
+                            pre_sources=pre_sources,
+                            post_sources=post_sources,
+                            lsp_enabled=True,
+                        )
+                        if has_diag_err:
+                            raise RuntimeError(f"Post-edit LSP diagnostics failed:\n{diag_digest}")
 
                 # Sweep ephemeral artifacts leaked by the sandbox (non-blocking)
                 try:

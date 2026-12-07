@@ -1,5 +1,8 @@
 # yani-engine:test — CI-parity test & multi-host validation image
 # Keeps sandbox Dockerfile (yani-base:latest) untouched.
+FROM golang:1.24-bookworm AS lsp-builder
+RUN CGO_ENABLED=0 go install github.com/isaacphi/mcp-language-server@v0.1.1
+
 FROM python:3.11-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -21,9 +24,11 @@ RUN npm install -g \
     @colbymchenry/codegraph@1.6.7 \
     && npm cache clean --force
 
-# uv package manager + Semgrep
+# uv package manager + Semgrep + basedpyright LSP
 ARG SEMGREP_VERSION=1.188.0
-RUN pip install --no-cache-dir uv "semgrep==${SEMGREP_VERSION}"
+ARG BASEDPYRIGHT_VERSION=1.40.2
+RUN pip install --no-cache-dir uv "semgrep==${SEMGREP_VERSION}" "basedpyright==${BASEDPYRIGHT_VERSION}"
+COPY --from=lsp-builder /go/bin/mcp-language-server /usr/local/bin/mcp-language-server
 
 # Plane-C Offline Toolchain & Structural Diff
 ARG GITLEAKS_VERSION=8.21.2

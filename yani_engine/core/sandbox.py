@@ -170,7 +170,38 @@ def _cleanup_all_sandboxes():
 
 atexit.register(_cleanup_all_sandboxes)
 
-async def _safe_async_execute(cmd_args: list, timeout: int = 120, max_bytes: int = 131072) -> str:
+def build_worktree_env(
+    worktree_path: str,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Inject CodeGraph daemon-suppression and LSP workspace env into worktree subprocesses."""
+    env = dict(base_env if base_env is not None else os.environ)
+    env["CODEGRAPH_NO_DAEMON"] = "1"
+    env["DO_NOT_TRACK"] = "1"
+    env["WORKTREE_PATH"] = str(worktree_path)
+    env["YANI_LSP_WORKSPACE"] = str(worktree_path)
+    return env
+
+
+def build_lsp_server_args(worktree_path: str) -> list[str]:
+    """Return mcp-language-server CLI invocation bound to the active worktree path."""
+    return [
+        "mcp-language-server",
+        "--workspace",
+        str(worktree_path),
+        "--lsp",
+        "basedpyright-langserver",
+        "--",
+        "--stdio",
+    ]
+
+
+async def _safe_async_execute(
+    cmd_args: list,
+    timeout: int = 120,
+    max_bytes: int = 131072,
+    env: dict[str, str] | None = None,
+) -> str:
     """
     Executes a subprocess asynchronously, draining streams non-blockingly
     to prevent OS pipe buffer deadlocks on massive output.
@@ -179,6 +210,7 @@ async def _safe_async_execute(cmd_args: list, timeout: int = 120, max_bytes: int
         # TASK 2: Launch process with process group isolation (start_new_session)
         process = await asyncio.create_subprocess_exec(
             *cmd_args,
+            env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=1024 * 1024,
@@ -240,12 +272,18 @@ async def _safe_async_execute(cmd_args: list, timeout: int = 120, max_bytes: int
 
 async def execute_bash(command: str, sandbox_mode: str = "yani-base", task_id: str = None, worker_id: str = None) -> str:
     work_dir = os.getcwd() if sandbox_mode == "native" else "/workspace"
-    env_wrapper = f"export PYTHONPATH={work_dir}:$PYTHONPATH && {command}"
-    
+    q_work_dir = shlex.quote(work_dir)
+    wt_env = build_worktree_env(work_dir)
+    env_wrapper = (
+        f"export PYTHONPATH={q_work_dir}:$PYTHONPATH "
+        f"CODEGRAPH_NO_DAEMON=1 DO_NOT_TRACK=1 "
+        f"WORKTREE_PATH={q_work_dir} YANI_LSP_WORKSPACE={q_work_dir} && {command}"
+    )
+
     user_map = f"{os.getuid()}:{os.getgid()}"
-    
+
     if sandbox_mode == "native":
-        return await _safe_async_execute(["bash", "-c", env_wrapper], timeout=120)
+        return await _safe_async_execute(["bash", "-c", env_wrapper], timeout=120, env=wt_env)
         
     elif sandbox_mode and sandbox_mode.startswith("compose:"):
         service_name = sandbox_mode.split(":")[1]
