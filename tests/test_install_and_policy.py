@@ -1,6 +1,8 @@
+import json
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -35,3 +37,24 @@ def test_yani_safety_toml_uses_literal_regex_and_blocks_force_push():
     assert re.search(rx, "git push origin main --force")
     assert re.search(rx, "git push -f origin main")
     assert not re.search(rx, "git push origin main")
+
+
+def test_root_plugin_json_registers_all_commands():
+    plugin_data = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    registered = set(plugin_data.get("commands", []))
+    on_disk = {f"commands/{p.name}" for p in (REPO_ROOT / "commands").glob("*.json")}
+    assert "commands/resume.json" in registered
+    assert "commands/update-docs.json" in registered
+    assert registered == on_disk
+
+
+def test_build_claude_bundle_check_verifies_manifests_and_commands():
+    res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "build_claude_bundle.py"), "--check"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is True
+    assert payload.get("command_count") == 11

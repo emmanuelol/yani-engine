@@ -57,6 +57,26 @@ def _check_manifest_versions(expected_version: str) -> list[str]:
     return errors
 
 
+def _check_plugin_commands() -> tuple[list[str], int]:
+    errors: list[str] = []
+    on_disk = {f"commands/{p.name}" for p in (ROOT / "commands").glob("*.json")}
+    plugin_path = ROOT / "plugin.json"
+    if not plugin_path.is_file():
+        return ["Missing manifest: plugin.json"], len(on_disk)
+    try:
+        registered = set(json.loads(plugin_path.read_text(encoding="utf-8")).get("commands", []))
+    except Exception as exc:
+        return [f"Invalid JSON in plugin.json: {exc}"], len(on_disk)
+
+    missing = sorted(on_disk - registered)
+    extra = sorted(registered - on_disk)
+    if missing:
+        errors.append(f"plugin.json missing commands: {missing}")
+    if extra:
+        errors.append(f"plugin.json lists unknown commands: {extra}")
+    return errors, len(on_disk)
+
+
 def _build_plugin_manifest(version: str) -> bytes:
     manifest = {
         "name": "yani-engine",
@@ -211,6 +231,8 @@ def check_bundle() -> int:
 
     version = _read_ssot_version()
     errors.extend(_check_manifest_versions(version))
+    cmd_errors, command_count = _check_plugin_commands()
+    errors.extend(cmd_errors)
 
     if not BUNDLE_DIR.is_dir() or BUNDLE_DIR.is_symlink():
         errors.append("claude-plugin/ directory missing or is symlink")
@@ -260,6 +282,7 @@ def check_bundle() -> int:
                 "action": "check",
                 "version": version,
                 "file_count": len(actual_files),
+                "command_count": command_count,
                 "errors": errors,
             }
         )
