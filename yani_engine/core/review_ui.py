@@ -13,6 +13,7 @@ regressions during structural extraction.
 
 import os
 import sys
+import logging
 import subprocess
 import shutil
 import difflib
@@ -21,6 +22,8 @@ import re
 import datetime
 
 from yani_engine.core.config import config
+
+logger = logging.getLogger(__name__)
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
     TaskRegistryState,
@@ -160,10 +163,8 @@ async def batch_diff_review(
                     console_diff.print(f"\n[bold cyan]Diff for {actual_filename}:[/bold cyan]")
                     console_diff.print(Text.from_ansi(res.stdout))
                     rendered_difft = True
-            except Exception as exc:
-                import logging
-
-                logging.getLogger(__name__).debug("difft fallback to unified_diff: %s", exc)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.debug("difft fallback to unified_diff: %s", exc)
                 rendered_difft = False
 
         if not rendered_difft:

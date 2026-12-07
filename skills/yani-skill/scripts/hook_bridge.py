@@ -655,7 +655,7 @@ def check_socket_preinstall(
                     return True, "failed", msg
                 data = json.loads(proc.stdout) if proc.stdout.strip() else {}
                 score = float(data.get("score", 0.0))
-            except Exception as exc:
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
                 msg = _bounded_gate_json(
                     {"gate": "socket_preinstall", "status": "failed", "reason": f"socket query failed: {exc}"}
                 )
