@@ -211,14 +211,20 @@ def create_mcp_wrapper(
         policy = guard.get_policy(server_name)
         is_fail_open = policy is not None and policy.fail_mode == FailMode.FAIL_OPEN
 
-        async with sem:
-            session = mcp_sessions[server_name]
-            async with trace_span(
+        async with (
+            sem,
+            trace_span(
                 "mcp.call_tool",
                 {"mcp.server": server_name, "mcp.tool": tool.name},
-            ) as span:
+            ) as span,
+        ):
                 t0 = time.time()
                 try:
+                    session = mcp_sessions.get(server_name)
+                    if session is None:
+                        raise RuntimeSchemaPinError(
+                            f"MCP session unavailable or revoked for server: {server_name}"
+                        )
                     result = await asyncio.wait_for(
                         session.call_tool(tool.name, arguments=kwargs), timeout=timeout_s
                     )
@@ -337,18 +343,28 @@ async def connect_mcp(
             server_name, tool, mcp_sessions, mcp_locks, _config, policy_guard=guard
         )
 
+    bg_tasks: set[asyncio.Task] = set()
+
+    async def _cancel_bg_tasks() -> None:
+        pending = list(bg_tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    exit_stack.push_async_callback(_cancel_bg_tasks)
+
     def _make_list_changed_handler(
         server_name: str,
         cb: PersistentCircuitBreaker,
         env: dict[str, str],
     ):
-        async def _on_message(message) -> None:
-            inner = getattr(message, "root", message)
-            if getattr(inner, "method", None) != "notifications/tools/list_changed":
-                return
+        async def _verify_on_list_changed() -> None:
             session = mcp_sessions.get(server_name)
             if session is None:
                 return
+            policy = guard.get_policy(server_name)
+            is_fail_closed = policy is None or policy.fail_mode == FailMode.FAIL_CLOSED
             try:
                 refreshed = await asyncio.wait_for(session.list_tools(), timeout=10.0)
                 refresh_server_tools(server_name, refreshed.tools, guard, env=env)
@@ -364,6 +380,19 @@ async def connect_mcp(
                     f"{server_name} listChanged refresh failed: {exc}",
                     file=sys.stderr,
                 )
+                if is_fail_closed:
+                    cb.record_failure(reason=f"listChanged refresh failed: {exc}")
+                    mcp_sessions.pop(server_name, None)
+
+        async def _on_message(message) -> None:
+            inner = getattr(message, "root", message)
+            if getattr(inner, "method", None) != "notifications/tools/list_changed":
+                return
+            # Spawn off-loop: awaiting session.list_tools() inline blocks
+            # ClientSession._receive_loop from reading the tools/list response.
+            task = asyncio.create_task(_verify_on_list_changed())
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
 
         return _on_message
 

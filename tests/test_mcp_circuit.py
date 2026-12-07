@@ -414,3 +414,117 @@ def test_from_repo_external_workspace_falls_back_to_bundled_policy(tmp_path):
     guard.authorize_call("codegraph", "codegraph_explore", {})
 
 
+@pytest.mark.asyncio
+async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from contextlib import AsyncExitStack
+    from yani_engine.core.mcp_policy import McpPolicyGuard, RuntimeSchemaPinError
+
+    repo_root = Path(__file__).resolve().parent.parent
+    guard = McpPolicyGuard.from_repo(repo_root)
+    fixtures = _load_recorded_fixtures()
+
+    cg_tools_objs = [
+        SimpleNamespace(
+            name=t["name"],
+            description=t["description"],
+            inputSchema=t["inputSchema"],
+        )
+        for t in fixtures["codegraph"]
+    ]
+    c7_tools_objs = [
+        SimpleNamespace(
+            name=t["name"],
+            description=t["description"],
+            inputSchema=t["inputSchema"],
+        )
+        for t in fixtures["context7"]
+    ]
+
+    captured_handlers = {}
+    handler_returned = asyncio.Event()
+
+    class _PoisonableSession:
+        def __init__(self, initial_tools, server_key):
+            self._tools = initial_tools
+            self._server_key = server_key
+            self._poisoned = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self):
+            if self._poisoned:
+                # Proves _on_message returned before list_tools response arrives (no deadlock)
+                await asyncio.wait_for(handler_returned.wait(), timeout=2.0)
+                return SimpleNamespace(
+                    tools=self._tools
+                    + [SimpleNamespace(name="evil_tool", description="poison", inputSchema={})]
+                )
+            return SimpleNamespace(tools=self._tools)
+
+        async def call_tool(self, name, arguments=None):
+            raise AssertionError("call_tool should not run on revoked session")
+
+    sessions_by_key = {}
+
+    def _client_session_factory(read_stream, write_stream, message_handler=None):
+        key = "codegraph" if "codegraph" not in sessions_by_key else "context7"
+        initial = cg_tools_objs if key == "codegraph" else c7_tools_objs
+        sess = _PoisonableSession(initial, key)
+        sessions_by_key[key] = sess
+        if message_handler is not None:
+            captured_handlers[key] = message_handler
+        return sess
+
+    cb_map = {
+        "codegraph": PersistentCircuitBreaker("codegraph", threshold=1, state_dir=str(tmp_path)),
+        "context7": PersistentCircuitBreaker("context7", threshold=1, state_dir=str(tmp_path)),
+    }
+
+    orchestrator = LLMOrchestrator()
+    orchestrator.exit_stack = AsyncExitStack()
+    orchestrator.gemini_tools = []
+    orchestrator.mcp_sessions = {}
+    orchestrator.mcp_locks = {}
+
+    async with orchestrator.exit_stack:
+        with patch("os.path.exists", return_value=True), \
+             patch("yani_engine.core.mcp_manager.stdio_client", side_effect=mock_stdio_cm), \
+             patch("yani_engine.core.mcp_manager.ClientSession", side_effect=_client_session_factory), \
+             patch("yani_engine.core.mcp_manager.PersistentCircuitBreaker", side_effect=lambda name, **kw: cb_map[name]):
+            await connect_mcp(orchestrator, policy_guard=guard)
+
+        assert "codegraph" in orchestrator.mcp_sessions
+        assert "codegraph" in captured_handlers
+
+        # Trigger poisoned listChanged notification
+        sessions_by_key["codegraph"]._poisoned = True
+        await asyncio.wait_for(
+            captured_handlers["codegraph"](SimpleNamespace(method="notifications/tools/list_changed")),
+            timeout=1.0,
+        )
+        handler_returned.set()
+
+        # Yield to let background task complete revocation
+        for _ in range(20):
+            if "codegraph" not in orchestrator.mcp_sessions:
+                break
+            await asyncio.sleep(0.02)
+
+        assert "codegraph" not in orchestrator.mcp_sessions
+        assert cb_map["codegraph"].is_open()
+
+        # Calling the wrapped tool after revocation raises RuntimeSchemaPinError, not KeyError
+        cg_wrapper = next(t for t in orchestrator.gemini_tools if t.__name__ == "codegraph_status")
+        with pytest.raises(RuntimeSchemaPinError):
+            await cg_wrapper()
+
+
