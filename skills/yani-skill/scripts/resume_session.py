@@ -193,7 +193,7 @@ def _handle_pause(cwd: Path, sid: str | None, next_scope: str, host: str) -> dic
     }
 
 
-def _handle_resume(cwd: Path, sid: str | None) -> dict[str, Any]:
+def _handle_resume(cwd: Path, sid: str | None, *, force: bool = False) -> dict[str, Any]:
     idx = journal.read_index(cwd)
     target_sid, entry = _select_session(idx.get("sessions", {}), sid)
     if not target_sid or not entry:
@@ -223,6 +223,8 @@ def _handle_resume(cwd: Path, sid: str | None) -> dict[str, Any]:
     live_git = _inspect_git(cwd)
     head_changed = bool(saved_head and live_git["git_head"] and saved_head != live_git["git_head"])
     branch_changed = bool(saved_branch and live_git["branch"] and saved_branch != live_git["branch"])
+    drift_detected = head_changed or branch_changed
+    hold = drift_detected and not force
 
     allowed_files = _load_plan_files(cwd)
     dirty_files = [_norm_rel_path(f) for f in live_git["dirty_files"]]
@@ -234,7 +236,8 @@ def _handle_resume(cwd: Path, sid: str | None) -> dict[str, Any]:
 
     return {
         "ok": True,
-        "action": "resume",
+        "action": "hold" if hold else "resume",
+        "requires_confirmation": hold,
         "session_id": target_sid,
         "status": eff_status,
         "host": entry.get("host"),
@@ -245,7 +248,7 @@ def _handle_resume(cwd: Path, sid: str | None) -> dict[str, Any]:
         "plan_hash": entry.get("plan_hash"),
         "memory_summary": memory_summary,
         "git_drift": {
-            "detected": head_changed or branch_changed,
+            "detected": drift_detected,
             "head_changed": head_changed,
             "branch_changed": branch_changed,
             "saved_head": saved_head,
@@ -274,6 +277,11 @@ def _format_md(res: dict[str, Any]) -> str:
         f"- **Dirty In Plan**: {', '.join(res.get('dirty_in_plan') or []) or 'none'}",
         f"- **Dirty Outside Plan**: {', '.join(res.get('dirty_outside_plan') or []) or 'none'}",
     ]
+    if res.get("action") == "hold":
+        lines.insert(
+            1,
+            "- **Action**: `HOLD` (git_drift detected; requires human confirmation, re-run with `--force`)",
+        )
     mem = res.get("memory_summary") or {}
     if mem.get("present"):
         lines.append(
@@ -290,18 +298,21 @@ def main() -> int:
     parser.add_argument("--next-scope", default="", help="Next scope instruction for resume")
     parser.add_argument("--host", default="unknown", help="Host identifier (gemini|claude|agy)")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
+    parser.add_argument("--force", action="store_true", help="Proceed with resume even when git_drift is detected")
     args = parser.parse_args()
 
     cwd = Path(args.cwd).resolve()
     if args.pause:
         res = _handle_pause(cwd, args.session_id, args.next_scope, args.host)
     else:
-        res = _handle_resume(cwd, args.session_id)
+        res = _handle_resume(cwd, args.session_id, force=args.force)
 
     if args.format == "md":
         print(_format_md(res))
     else:
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    if res.get("action") == "hold":
+        return 2
     return 0 if res.get("ok") else 1
 
 

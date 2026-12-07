@@ -105,14 +105,17 @@ def test_save_plan_pause_git_drift_and_resume_reconciliation(tmp_path):
     # Corrupt index.json to 0 bytes to verify rebuild fallback during resume
     (tmp_path / ".yani" / "journal" / "index.json").write_bytes(b"")
 
-    res_resume = subprocess.run(
+    # Without --force, git_drift must fail closed (action='hold', requires_confirmation=True, exit 2)
+    res_hold = subprocess.run(
         [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path)],
         capture_output=True,
         text=True,
     )
-    assert res_resume.returncode == 0, res_resume.stdout + res_resume.stderr
-    r_out = json.loads(res_resume.stdout)
+    assert res_hold.returncode == 2, res_hold.stdout + res_hold.stderr
+    r_out = json.loads(res_hold.stdout)
     assert r_out["ok"] is True
+    assert r_out["action"] == "hold"
+    assert r_out["requires_confirmation"] is True
     assert r_out["session_id"] == "S-lite-1"
     assert r_out["status"] == "paused"
     assert r_out["next_scope"] == "Finish T-01 tests"
@@ -122,15 +125,28 @@ def test_save_plan_pause_git_drift_and_resume_reconciliation(tmp_path):
     assert "src/app.py" in r_out["dirty_in_plan"]
     assert "rogue.py" in r_out["dirty_outside_plan"]
 
-    # Also check markdown output mode
+    # Markdown output mode also holds at exit 2 with --force guidance
     res_md = subprocess.run(
         [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path), "--format", "md"],
         capture_output=True,
         text=True,
     )
-    assert res_md.returncode == 0
+    assert res_md.returncode == 2
     assert "S-lite-1" in res_md.stdout
     assert "Finish T-01 tests" in res_md.stdout
+    assert "HOLD" in res_md.stdout and "--force" in res_md.stdout
+
+    # Explicit --force unlocks resume (exit 0, action='resume', requires_confirmation=False)
+    res_force = subprocess.run(
+        [sys.executable, str(RESUME_SESSION), "--cwd", str(tmp_path), "--force"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_force.returncode == 0, res_force.stdout + res_force.stderr
+    f_out = json.loads(res_force.stdout)
+    assert f_out["ok"] is True
+    assert f_out["action"] == "resume"
+    assert f_out["requires_confirmation"] is False
 
 
 def test_resume_session_missing_journal_returns_error(tmp_path):
