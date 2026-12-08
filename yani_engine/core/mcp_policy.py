@@ -28,6 +28,26 @@ DEFAULT_SPAN_BUDGETS_MS: dict[str, int] = {
     "cli_gate": 45000,
 }
 
+PHASE_ALLOWED_TOOLS: dict[str, set[str]] = {
+    "diagnostics_sweep": {"diagnostics"},
+    "plan": {
+        "codegraph_explore",
+        "codegraph_node",
+        "codegraph_impact",
+        "codegraph_callers",
+        "codegraph_callees",
+        "codegraph_status",
+        "definition",
+        "references",
+        "hover",
+        "resolve-library-id",
+        "get-library-docs",
+        "read_wiki_structure",
+        "read_wiki_contents",
+        "ask_question",
+    },
+}
+
 
 class GateStatus(StrEnum):
     PASSED = "passed"
@@ -134,6 +154,7 @@ class McpPolicyGuard:
         self._evidence_dir: Path = evidence_dir or (Path.cwd() / ".yani" / "evidence")
         self._require_lockfile_pin: bool = require_lockfile_pin
         self._session: dict[str, str] = {}
+        self._frozen_tool_arrays: dict[str, str] = {}
 
     @classmethod
     def from_repo(cls, repo_root: Path) -> McpPolicyGuard:
@@ -264,8 +285,10 @@ class McpPolicyGuard:
         server: str,
         tool: str,
         args: dict[str, Any] | None = None,
+        *,
+        phase: str | None = None,
     ) -> None:
-        """Raise PermissionError if server/tool is not authorized by policy."""
+        """Raise PermissionError if server/tool is not authorized by policy or phase."""
         del args
         policy = self._policies.get(server)
         if policy is None:
@@ -274,6 +297,28 @@ class McpPolicyGuard:
             raise PermissionError(f"Tool explicitly blocked by policy: {server}.{tool}")
         if policy.allowed_tools and tool not in policy.allowed_tools:
             raise PermissionError(f"Tool not in whitelist for {server}: {tool}")
+        if phase is not None:
+            phase_allowed = PHASE_ALLOWED_TOOLS.get(phase)
+            if phase_allowed is not None and tool not in phase_allowed:
+                raise PermissionError(
+                    f"Tool {server}.{tool} not permitted in phase {phase}"
+                )
+
+    def freeze_tool_array(self, scope: str, tools: list[Any]) -> str:
+        """Freeze deterministic tool-array hash for a wave/session scope."""
+        digest = compute_tool_schema_hash(tools)
+        self._frozen_tool_arrays[scope] = digest
+        return digest
+
+    def verify_tool_array_immutable(self, scope: str, tools: list[Any]) -> str:
+        """Verify tool array has not mutated since freeze_tool_array(scope, ...)."""
+        expected = self._frozen_tool_arrays.get(scope)
+        current = compute_tool_schema_hash(tools)
+        if expected is not None and current != expected:
+            raise RuntimeSchemaPinError(
+                f"Tool array mutation forbidden for {scope}: expected {expected}, got {current}"
+            )
+        return current
 
     def bound_output(
         self,

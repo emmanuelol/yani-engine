@@ -252,6 +252,7 @@ Success Criteria: {success_criteria}
             model_name=model_name,
             tools=orchestrator._get_tools_for_command("audit"),
             system_instruction=sys_inst,
+            session_role="brain",
         )
 
         with console.status(f"[cyan]LLM Evaluator analyzing {t_id}...[/cyan]", spinner="dots") as status:
