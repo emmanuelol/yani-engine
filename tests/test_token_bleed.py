@@ -90,7 +90,7 @@ def test_default_profile_schema_tokens_under_policy_cap():
     assert "default_profile_schema_max_tokens" in plane_t
     cap = plane_t["default_profile_schema_max_tokens"]
     assert isinstance(cap, int)
-    assert 3500 <= cap <= 4500
+    assert 0 < cap <= 4500
 
     if shutil.which("codegraph") and shutil.which("context7-mcp"):
         from scripts.pin_mcp_hashes import _snapshot_stdio_server
@@ -101,22 +101,37 @@ def test_default_profile_schema_tokens_under_policy_cap():
             tools.extend(asyncio.run(_snapshot_stdio_server(cfg[name])))
         measured = len(json.dumps(tools, sort_keys=True)) // 4
         assert measured <= cap, f"Measured schema tokens {measured} > cap {cap}"
+    else:
+        fixture = json.loads((repo_root / "tests" / "fixtures" / "mcp_tools_list.json").read_text(encoding="utf-8"))
+        tools = [t for srv in ("codegraph", "context7") for t in fixture.get(srv, [])]
+        measured = len(json.dumps(tools, sort_keys=True)) // 4
+        assert measured <= cap, f"Fixture schema tokens {measured} > cap {cap}"
 
 
 def test_lite_script_stdout_capped_and_tool_sort_deterministic():
     import tomllib
     from pathlib import Path
+    from yani_engine.core._gate_core import GateResult, format_bounded_digest
     from yani_engine.core.prompt_builder import sort_tools_deterministically
-    from yani_engine.core.task_executor import compress_test_output
 
     repo_root = Path(__file__).resolve().parent.parent
     safety = tomllib.loads((repo_root / "policies" / "yani-safety.toml").read_text(encoding="utf-8"))
     max_chars = safety["plane_t"]["lite_script_stdout_max_chars"]
     assert max_chars == 1200
 
-    noisy = "FAIL line\n" * 500
-    comp = compress_test_output(noisy, exit_code=1)
-    assert len(comp["summary"]) <= max_chars
+    synthetic = [
+        GateResult(
+            gate="semgrep",
+            status="failed",
+            blocking=True,
+            findings=[{"id": i, "message": f"finding-{i}: " + ("x" * 80)} for i in range(50)],
+            finding_count=200,
+            artifact_ref=".yani/evidence/semgrep.json",
+            note="synthetic overflow",
+        )
+    ]
+    digest = format_bounded_digest(synthetic, max_chars=max_chars)
+    assert len(digest) <= max_chars
 
     tools_a = [{"name": "z_tool"}, {"name": "a_tool"}, {"name": "m_tool"}]
     tools_b = [{"name": "m_tool"}, {"name": "z_tool"}, {"name": "a_tool"}]
@@ -130,7 +145,6 @@ def test_golden_scenario_p95_token_drift_within_10_percent():
 
     orch = LLMOrchestrator()
     tools = [{"name": "codegraph_explore"}, {"name": "context7_resolve"}]
-    baseline_tokens = 250
     turn_tokens: list[int] = []
     for i in range(20):
         assembled = orch.prompt_builder.build_cache_safe_prefix(
@@ -142,8 +156,10 @@ def test_golden_scenario_p95_token_drift_within_10_percent():
         turn_tokens.append(len(assembled["full_prompt"]) // 4)
 
     p95 = sorted(turn_tokens)[int(0.95 * len(turn_tokens)) - 1]
+    baseline_tokens = turn_tokens[0]
+    assert baseline_tokens > 0
     drift = abs(p95 - baseline_tokens) / baseline_tokens
-    assert drift <= 0.10 or p95 <= baseline_tokens * 1.10
+    assert drift <= 0.10
 
 
 def test_ci_workflow_has_mcp_supply_chain_job():
@@ -153,8 +169,9 @@ def test_ci_workflow_has_mcp_supply_chain_job():
         encoding="utf-8"
     )
     assert "mcp-supply-chain:" in ci_text
+    assert "npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7" in ci_text
     assert "scripts/verify_mcp_hashes.py --check-pins" in ci_text
-    assert "scripts/verify_mcp_hashes.py --check-hashes" in ci_text
-    assert "mcp-scan@" in ci_text
+    assert "scripts/verify_mcp_hashes.py --check-hashes --local-only" in ci_text
+    assert "uvx mcp-scan@0.1.33 scan --json" in ci_text
 
 

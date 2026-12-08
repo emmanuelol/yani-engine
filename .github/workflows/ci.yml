@@ -101,6 +101,10 @@ jobs:
           uv pip install -r requirements.txt
           uv pip install -e .
 
+      - name: Install Pinned Local MCP Servers
+        run: |
+          npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7
+
       - name: Verify MCP Version Pins & Schema Hashes
         run: |
           source .venv/bin/activate
@@ -109,7 +113,15 @@ jobs:
 
       - name: Run Pinned mcp-scan Security Gate
         run: |
-          uvx mcp-scan@0.1.33 --json .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json
+          uvx mcp-scan@0.1.33 scan --json .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json > /tmp/mcp-scan.json
+          python3 -c '
+          import json, sys
+          data = json.load(open("/tmp/mcp-scan.json"))
+          issues = [i for entry in (data.values() if isinstance(data, dict) else []) for i in (entry.get("issues", []) if isinstance(entry, dict) else [])]
+          if issues:
+              print(json.dumps(issues, indent=2), file=sys.stderr)
+              sys.exit(1)
+          '
 
   docker-test:
     name: Build & Validate Dockerfile.test
