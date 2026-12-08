@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "docker-gateway": {
+      "command": "docker",
+      "args": [
+        "mcp",
+        "gateway",
+        "run",
+        "--cpus=2",
+        "--memory=2g"
+      ]
+    }
+  }
+}
