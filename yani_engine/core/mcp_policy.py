@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 ENGINE_ROOT = Path(__file__).resolve().parent.parent.parent
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_INDEXED_FILES_RE = re.compile(r"\(\d+ files indexed\)")
 
 
 def _safe_path_segment(value: str) -> str:
@@ -106,15 +107,17 @@ def _tool_name(tool: Any) -> str:
 def _normalize_tool(tool: Any) -> dict[str, Any]:
     if isinstance(tool, dict):
         schema = tool.get("inputSchema", tool.get("input_schema", {}))
+        desc = _INDEXED_FILES_RE.sub("(N files indexed)", str(tool.get("description", "")))
         return {
             "name": str(tool.get("name", "")),
-            "description": str(tool.get("description", "")),
+            "description": desc,
             "inputSchema": schema if schema is not None else {},
         }
     schema = getattr(tool, "inputSchema", getattr(tool, "input_schema", {}))
+    desc = _INDEXED_FILES_RE.sub("(N files indexed)", str(getattr(tool, "description", "")))
     return {
         "name": str(getattr(tool, "name", "")),
-        "description": str(getattr(tool, "description", "")),
+        "description": desc,
         "inputSchema": schema if schema is not None else {},
     }
 
