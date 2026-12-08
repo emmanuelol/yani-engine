@@ -503,3 +503,91 @@ async def test_brain_handlers_pass_session_role_brain(tmp_path, monkeypatch):
     )
     await handle_audit(o3, [])
     assert o3.provider.create_chat_session.await_args.kwargs.get("session_role") == "brain"
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_sorts_tools_and_gates_explicit_cache_api():
+    from yani_engine.core.llm_provider import GeminiProvider
+
+    def tool_z():
+        """Z."""
+
+    def tool_a():
+        """A."""
+
+    captured_cfgs: list[dict] = []
+    fake_client = MagicMock()
+    fake_client.aio.caches.create = AsyncMock(return_value=SimpleNamespace(name="cachedContents/c-123"))
+
+    async def _fake_create(*, model, config, **_kw):
+        captured_cfgs.append(dict(config))
+        return SimpleNamespace(**config)
+
+    fake_client.aio.chats.create = AsyncMock(side_effect=_fake_create)
+
+    with patch("yani_engine.core.llm_provider.genai.Client", return_value=fake_client):
+        gp = GeminiProvider(api_key="gem-test")
+        small_sess = await gp.create_chat_session(
+            model_name="gemini-3.6-flash",
+            tools=[tool_z, tool_a],
+            system_instruction="short",
+        )
+        assert [t.__name__ for t in small_sess._yani_tools] == ["tool_a", "tool_z"]
+        assert [t.__name__ for t in captured_cfgs[0]["tools"]] == ["tool_a", "tool_z"]
+        fake_client.aio.caches.create.assert_not_awaited()
+        assert "cached_content" not in captured_cfgs[0]
+
+        large_sess = await gp.create_chat_session(
+            model_name="gemini-3.6-flash",
+            tools=[tool_z, tool_a],
+            system_instruction="A" * 20000,
+        )
+        fake_client.aio.caches.create.assert_awaited_once()
+        assert captured_cfgs[1].get("cached_content") == "cachedContents/c-123"
+        assert large_sess._yani_explicit_cache_eligible is True
+
+
+@pytest.mark.asyncio
+async def test_task_executor_passes_worker_role_and_no_eviction(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    from yani_engine.core.llm_provider import AnthropicProvider
+    from yani_engine.core.task_executor import TaskExecutor
+
+    orch = LLMOrchestrator()
+    orch.sandbox_mode = "native"
+    orch.model = "claude-sonnet-4-5"
+    orch.active_wave_id = "wave-7"
+    orch.prompt_builder._get_system_instructions = AsyncMock(return_value="SYS")
+
+    with patch("anthropic.AsyncAnthropic"):
+        real_provider = AnthropicProvider(api_key="sk-ant-test")
+    spy_create = AsyncMock(wraps=real_provider.create_chat_session)
+    real_provider.create_chat_session = spy_create
+    orch.provider = real_provider
+    orch.providers = {"cloud": real_provider}
+    orch.agent_runner._run_with_tools = AsyncMock(return_value=SimpleNamespace(text="ok", usage_metadata=None))
+
+    await TaskExecutor(orch).execute_task("T-001", "Worker test")
+    kw = spy_create.await_args.kwargs
+    assert kw["session_role"] == "worker"
+    assert kw["allow_history_eviction"] is False
+    sess = await spy_create.return_value if hasattr(spy_create.return_value, "__await__") else None
+    del sess
+    # Check session created by spy_create
+    created_sess = orch.agent_runner._run_with_tools.await_args.args[0]
+    assert created_sess["allow_history_eviction"] is False
+    assert created_sess["_yani_wave_id"] == "wave-7"
+
+
+@pytest.mark.asyncio
+async def test_build_fresh_wave_context_avoids_schema_double_count(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    orch = LLMOrchestrator()
+    orch.prompt_builder._get_system_instructions = AsyncMock(return_value="SYS_ONLY")
+    ctx = await orch.build_fresh_wave_context(
+        wave_index=1,
+        tasks=[{"id": "T-1", "title": "Demo"}],
+        radius_skeleton="SKEL",
+    )
+    assert "# TOOL SCHEMAS (SORTED)" not in ctx["prompt"]
+    assert "SYS_ONLY" in ctx["prompt"]

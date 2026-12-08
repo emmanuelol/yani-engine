@@ -599,11 +599,34 @@ class TaskExecutor:
             print(f"[Fast Tier] Task {task_id} ({effort} effort) -> Routing to {target_model}")
 
         system_instructions = await o.prompt_builder._get_system_instructions(command="execute", task_id=task_id)
-        chat_session = await active_provider.create_chat_session(
-            model_name=target_model,
-            tools=o._get_tools_for_command("execute"),
-            system_instruction=system_instructions,
-        )
+        import inspect
+
+        create_kwargs: dict[str, Any] = {
+            "model_name": target_model,
+            "tools": o._get_tools_for_command("execute"),
+            "system_instruction": system_instructions,
+        }
+        try:
+            sig = inspect.signature(active_provider.create_chat_session)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_varkw or "session_role" in sig.parameters:
+                create_kwargs["session_role"] = "worker"
+            if has_varkw or "allow_history_eviction" in sig.parameters:
+                create_kwargs["allow_history_eviction"] = False
+        except (TypeError, ValueError):
+            pass
+
+        chat_session = await active_provider.create_chat_session(**create_kwargs)
+        wave_id = getattr(o, "active_wave_id", None) or f"wave-{task_id}"
+        if isinstance(chat_session, dict):
+            chat_session["_yani_wave_id"] = wave_id
+        else:
+            try:
+                setattr(chat_session, "_yani_wave_id", wave_id)
+            except AttributeError:
+                pass
 
         # ------------------------------------------------------------------
         # 6. Assemble prompt payload with CodeGraph/checkpoint protocols

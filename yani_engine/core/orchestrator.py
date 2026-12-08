@@ -47,6 +47,7 @@ class WaveInputCeilingError(BudgetExhaustedException):
 
 
 def _load_task_input_ceiling_tokens() -> int:
+    import logging
     import tomllib
     from pathlib import Path
 
@@ -60,8 +61,8 @@ def _load_task_input_ceiling_tokens() -> int:
                 val = data.get("plane_t", {}).get("task_input_ceiling_tokens")
                 if isinstance(val, int) and val > 0:
                     return val
-            except (OSError, tomllib.TOMLDecodeError):
-                pass
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                logging.getLogger(__name__).warning("Failed to parse %s: %s", candidate, exc)
     return 48000
 
 
@@ -203,19 +204,22 @@ class LLMOrchestrator:
         static_sys = await self.prompt_builder._get_system_instructions(command="execute")
         task_summary = ", ".join(f"{t.get('id')}:{t.get('title', '')}" for t in tasks)
         assembled = self.prompt_builder.build_cache_safe_prefix(
-            tools=self._get_tools_for_command("execute"),
+            tools=[],
             system_rules=static_sys,
             repo_skeleton=radius_skeleton,
             wave_task=f"Wave {wave_index}: {task_summary}",
             delta_hunks=wave_delta,
         )
-        projected_tokens = len(assembled["full_prompt"]) // 4
+        prompt_text = assembled["full_prompt"]
+        if prompt_text.startswith("# TOOL SCHEMAS (SORTED)\n[]\n\n"):
+            prompt_text = prompt_text[len("# TOOL SCHEMAS (SORTED)\n[]\n\n"):]
+        projected_tokens = len(prompt_text) // 4
         self.enforce_wave_input_ceiling(projected_tokens, ceiling_tokens=ceiling_tokens)
         return {
             "wave_index": wave_index,
             "worker_history": [],
             "prefix_hash": assembled["prefix_hash"],
-            "prompt": assembled["full_prompt"],
+            "prompt": prompt_text,
             "projected_tokens": projected_tokens,
         }
 
