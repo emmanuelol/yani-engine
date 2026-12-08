@@ -105,6 +105,13 @@ jobs:
         run: |
           npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7
 
+      - name: Initialize CodeGraph Index for Deterministic Schema Surface
+        env:
+          DO_NOT_TRACK: "1"
+          CODEGRAPH_TELEMETRY: "0"
+        run: |
+          codegraph init -y --local-only
+
       - name: Verify MCP Version Pins & Schema Hashes
         run: |
           source .venv/bin/activate
