@@ -71,6 +71,46 @@ jobs:
           source .venv/bin/activate
           pytest tests/ -v
 
+  mcp-supply-chain:
+    name: MCP Supply-Chain & Hash Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (For Pinned MCP Servers)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies
+        run: |
+          uv venv .venv
+          source .venv/bin/activate
+          uv pip install -r requirements.txt
+          uv pip install -e .
+
+      - name: Verify MCP Version Pins & Schema Hashes
+        run: |
+          source .venv/bin/activate
+          python3 scripts/verify_mcp_hashes.py --check-pins
+          python3 scripts/verify_mcp_hashes.py --check-hashes --local-only
+
+      - name: Run Pinned mcp-scan Security Gate
+        run: |
+          uvx mcp-scan@0.1.33 --json .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json
+
   docker-test:
     name: Build & Validate Dockerfile.test
     runs-on: ubuntu-latest
