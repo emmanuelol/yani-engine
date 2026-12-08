@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "sonarqube": {
+      "command": "docker",
+      "args": [
+        "run",
+        "-i",
+        "--rm",
+        "--read-only",
+        "mcp/sonarqube:1.2.0"
+      ],
+      "defer_loading": true
+    }
+  }
+}

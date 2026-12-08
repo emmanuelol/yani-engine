@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "grafana": {
+      "command": "docker",
+      "args": [
+        "run",
+        "-i",
+        "--rm",
+        "--read-only",
+        "mcp/grafana:0.2.0"
+      ],
+      "defer_loading": true
+    }
+  }
+}
