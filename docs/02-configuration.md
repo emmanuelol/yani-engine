@@ -37,6 +37,12 @@ For isolated multi-server tool execution via Docker MCP Gateway without Docker D
 - Enable the opt-in profile [gateway.mcp.json](../profiles/gateway.mcp.json), which launches `docker mcp gateway run --cpus=2 --memory=2g`.
 - Default host configs (including `claude-plugin/.mcp.json`) remain Docker-free and stdio-pinned.
 
+### Host Non-Interactive `npx` Prerequisite
+Host configs omit `-y`/`--yes` for supply-chain safety; pre-install pinned stdio MCP binaries once on developer hosts so non-interactive clients do not prompt:
+```bash
+npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7
+```
+
 ## Related Docs
 
 - [Installation Guide](01-installation.md)
