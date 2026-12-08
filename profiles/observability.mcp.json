@@ -7,6 +7,10 @@
         "-i",
         "--rm",
         "--read-only",
+        "-e",
+        "GRAFANA_URL",
+        "-e",
+        "GRAFANA_API_KEY",
         "mcp/grafana:0.2.0"
       ],
       "defer_loading": true

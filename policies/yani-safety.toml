@@ -103,6 +103,19 @@ allowed_tools = [
   "ask_question",
 ]
 
+[mcp_servers.playwright]
+fail_mode = "fail_open"
+span_budget_class = "query"
+max_output_chars = 1600
+allowed_tools = [
+  "browser_navigate",
+  "browser_snapshot",
+  "browser_click",
+  "browser_type",
+  "browser_take_screenshot",
+  "browser_close",
+]
+
 [plane_t]
 lite_script_stdout_max_chars = 1200
 targeted_test_selection = true

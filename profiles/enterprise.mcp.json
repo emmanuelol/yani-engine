@@ -7,6 +7,10 @@
         "-i",
         "--rm",
         "--read-only",
+        "-e",
+        "SONARQUBE_TOKEN",
+        "-e",
+        "SONARQUBE_URL",
         "mcp/sonarqube:1.2.0"
       ],
       "defer_loading": true

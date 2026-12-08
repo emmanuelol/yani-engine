@@ -236,3 +236,73 @@ def test_verify_mcp_hashes_check_hashes_detects_drift(tmp_path, monkeypatch):
         lambda **kwargs: json.loads(lockfile.read_text(encoding="utf-8")),
     )
     assert verify_mcp_hashes.check_hashes(lockfile_path=lockfile, local_only=True) == []
+
+
+def test_verify_mcp_hashes_check_pins_closes_npx_and_docker_bypasses(tmp_path):
+    from scripts.verify_mcp_hashes import check_pins
+
+    bypass_mcp = tmp_path / "bypass.mcp.json"
+    bypass_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "npx_multi_unpinned": {
+                        "command": "npx",
+                        "args": ["--package=@upstash/context7-mcp@4.9.7", "--package=evilpkg", "context7-mcp"],
+                    },
+                    "docker_gateway_spoof": {
+                        "command": "docker",
+                        "args": ["run", "gateway"],
+                    },
+                    "docker_volume_colon_spoof": {
+                        "command": "docker",
+                        "args": ["run", "-v", "/host:/container", "-p", "8080:80", "mcp/grafana"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    errors = check_pins([bypass_mcp])
+    joined = "\n".join(errors)
+    assert "npx_multi_unpinned" in joined
+    assert "docker_gateway_spoof" in joined
+    assert "docker_volume_colon_spoof" in joined
+
+    valid_mcp = tmp_path / "valid_docker.mcp.json"
+    valid_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "registry_port": {
+                        "command": "docker",
+                        "args": ["run", "-i", "--rm", "localhost:5000/org/img:1.0.0"],
+                    },
+                    "sha256_pin": {
+                        "command": "docker",
+                        "args": ["run", f"ghcr.io/org/img@sha256:{'a' * 64}"],
+                    },
+                    "gateway": {
+                        "command": "docker",
+                        "args": ["mcp", "gateway", "run", "--cpus=2", "--memory=2g"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_pins([valid_mcp]) == []
+
+
+def test_real_policies_playwright_envelope_and_profile_env_passthrough():
+    safety = tomllib.loads(SAFETY_TOML.read_text(encoding="utf-8"))
+    pw = safety["mcp_servers"]["playwright"]
+    assert pw["max_output_chars"] == 1600
+
+    obs = json.loads((REPO_ROOT / "profiles" / "observability.mcp.json").read_text(encoding="utf-8"))
+    obs_args = obs["mcpServers"]["grafana"]["args"]
+    assert "GRAFANA_URL" in obs_args and "GRAFANA_API_KEY" in obs_args
+
+    ent = json.loads((REPO_ROOT / "profiles" / "enterprise.mcp.json").read_text(encoding="utf-8"))
+    ent_args = ent["mcpServers"]["sonarqube"]["args"]
+    assert "SONARQUBE_TOKEN" in ent_args and "SONARQUBE_URL" in ent_args

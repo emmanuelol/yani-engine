@@ -24,7 +24,30 @@ DEFAULT_PIN_FILES = [
 ]
 
 _VERSION_AT_RE = re.compile(r"^(@[^/]+/[^@]+|[^@/]+)@(\d+\.\d+\.\d+(?:[-+.\w]+)?)$")
-_DOCKER_TAG_RE = re.compile(r"^[^:]+:([^:@]+)$")
+_DOCKER_PINNED_IMAGE_RE = re.compile(
+    r"^(?:[^\s:=]+(?::\d+)?/)?[^\s:@]+(?:/[^\s:@]+)*:(?!latest$)[^\s:@]+$"
+    r"|^[^\s@]+@sha256:[0-9a-fA-F]{64}$"
+)
+_DOCKER_VALUE_FLAGS = {
+    "-e", "--env", "-v", "--volume", "-p", "--publish", "-w", "--workdir",
+    "-u", "--user", "-m", "--memory", "--cpus", "--name", "--network", "--entrypoint",
+}
+
+
+def _extract_docker_run_image(args: list[str]) -> str | None:
+    if not args or args[0] != "run":
+        return None
+    idx = 1
+    while idx < len(args):
+        tok = str(args[idx])
+        if tok in _DOCKER_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok
+    return None
 
 
 def _extract_servers(data: dict) -> dict[str, dict]:
@@ -62,23 +85,28 @@ def check_pins(paths: Iterable[Path]) -> list[str]:
                 errors.append(f"{path} [{name}]: forbidden @latest/:latest floating tag")
 
             if cmd == "npx":
-                pkg_specs = [
-                    a[len("--package=") :] if a.startswith("--package=") else a
-                    for a in args
-                    if isinstance(a, str) and not (a.startswith("-") and not a.startswith("--package="))
-                ]
-                pinned = any(_VERSION_AT_RE.match(spec) for spec in pkg_specs)
-                if not pinned:
+                explicit_pkgs: list[str] = []
+                positionals: list[str] = []
+                idx = 0
+                while idx < len(args):
+                    tok = str(args[idx])
+                    if tok.startswith("--package="):
+                        explicit_pkgs.append(tok[len("--package=") :])
+                    elif tok in {"-p", "--package"} and idx + 1 < len(args):
+                        explicit_pkgs.append(str(args[idx + 1]))
+                        idx += 1
+                    elif not tok.startswith("-"):
+                        positionals.append(tok)
+                    idx += 1
+                specs_to_check = explicit_pkgs if explicit_pkgs else positionals[:1]
+                if not specs_to_check or not all(_VERSION_AT_RE.match(spec) for spec in specs_to_check):
                     errors.append(f"{path} [{name}]: npx server must pin exact package version")
             elif cmd == "docker":
-                image_args = [
-                    a for a in args if isinstance(a, str) and not a.startswith("-") and a not in {"run", "mcp", "gateway"}
-                ]
-                if not image_args or not any(
-                    (_DOCKER_TAG_RE.match(a) and not a.endswith(":latest")) or "@sha256:" in a for a in image_args
-                ):
-                    if "gateway" not in args:
-                        errors.append(f"{path} [{name}]: docker server must pin exact image tag or @sha256")
+                if args[:3] == ["mcp", "gateway", "run"]:
+                    continue
+                image = _extract_docker_run_image([str(a) for a in args])
+                if not image or not _DOCKER_PINNED_IMAGE_RE.match(image):
+                    errors.append(f"{path} [{name}]: docker server must pin exact image tag or @sha256")
     return errors
 
 
