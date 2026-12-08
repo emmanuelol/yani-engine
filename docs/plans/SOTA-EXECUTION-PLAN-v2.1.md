@@ -425,7 +425,7 @@ Phase 4 eliminates floating `npx -y` host execution across `.mcp.json`, `claude-
 * **Location:** New `mcp-supply-chain` job in `.github/workflows/ci.yml`; measured cap in `policies/yani-safety.toml`; assertions in existing `tests/test_token_bleed.py`
 * **Required Action:** Add `mcp-supply-chain` to `.github/workflows/ci.yml` running: (1) `verify_mcp_hashes.py --check-pins` and `--check-hashes`; and (2) pinned `mcp-scan` poisoning scan (as an independent security step after verifying its CLI flags). In `tests/test_token_bleed.py`, measure actual default-profile tool-schema tokens, record `default_profile_schema_max_tokens = ceil(measured * 1.1)` in `policies/yani-safety.toml`, and assert default schema tokens ≤ cap, lite script stdout ≤ 1,200 chars, deterministic tool sort stability, and golden-scenario p95 token drift ≤ 10%.
 * **Definition of Done (DoD):** CI fails closed on unpinned specs, hash drift, poisoning flags, measured schema overflow, or oversized lite stdout.
-* **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_token_bleed.py -v`
+* **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_token_bleed.py tests/test_mcp_policy.py -v`
 
 ### - [x] Task 31: Add Headless Docker MCP Gateway Profile & Update Architecture Docs
 
