@@ -104,21 +104,27 @@ def _tool_name(tool: Any) -> str:
     return str(getattr(tool, "name", ""))
 
 
-def _normalize_tool(tool: Any) -> dict[str, Any]:
+def extract_tool_input_schema(tool: Any) -> dict[str, Any]:
+    """Extract JSON input schema across dict and mcp 1.x (inputSchema) / 2.x (input_schema)."""
     if isinstance(tool, dict):
-        schema = tool.get("inputSchema", tool.get("input_schema", {}))
-        desc = _INDEXED_FILES_RE.sub("(N files indexed)", str(tool.get("description", "")))
-        return {
-            "name": str(tool.get("name", "")),
-            "description": desc,
-            "inputSchema": schema if schema is not None else {},
-        }
-    schema = getattr(tool, "inputSchema", getattr(tool, "input_schema", {}))
-    desc = _INDEXED_FILES_RE.sub("(N files indexed)", str(getattr(tool, "description", "")))
+        schema = tool.get("inputSchema", tool.get("input_schema"))
+    elif hasattr(tool, "inputSchema"):
+        schema = tool.inputSchema
+    elif hasattr(tool, "input_schema"):
+        schema = tool.input_schema
+    else:
+        schema = None
+    return schema if isinstance(schema, dict) else {}
+
+
+def _normalize_tool(tool: Any) -> dict[str, Any]:
+    raw_desc = tool.get("description", "") if isinstance(tool, dict) else getattr(tool, "description", "")
+    desc = _INDEXED_FILES_RE.sub("(N files indexed)", str(raw_desc))
+    name = str(tool.get("name", "")) if isinstance(tool, dict) else str(getattr(tool, "name", ""))
     return {
-        "name": str(getattr(tool, "name", "")),
+        "name": name,
         "description": desc,
-        "inputSchema": schema if schema is not None else {},
+        "inputSchema": extract_tool_input_schema(tool),
     }
 
 
