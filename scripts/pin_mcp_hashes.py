@@ -54,6 +54,9 @@ def _resolve_local_command(command: str, args: list[str]) -> tuple[str, list[str
         if "@upstash/context7-mcp" in args and shutil.which("context7-mcp"):
             idx = args.index("@upstash/context7-mcp")
             return "context7-mcp", args[idx + 1 :]
+        if "context7-mcp" in args and shutil.which("context7-mcp"):
+            idx = args.index("context7-mcp")
+            return "context7-mcp", args[idx + 1 :]
     return command, args
 
 
