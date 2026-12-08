@@ -306,3 +306,35 @@ def test_real_policies_playwright_envelope_and_profile_env_passthrough():
     ent = json.loads((REPO_ROOT / "profiles" / "enterprise.mcp.json").read_text(encoding="utf-8"))
     ent_args = ent["mcpServers"]["sonarqube"]["args"]
     assert "SONARQUBE_TOKEN" in ent_args and "SONARQUBE_URL" in ent_args
+
+
+def test_verify_mcp_hashes_rejects_floating_docker_tags_and_empty_lockfile(tmp_path, monkeypatch):
+    from scripts import verify_mcp_hashes
+
+    floating_tags = tmp_path / "floating_tags.mcp.json"
+    floating_tags.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "docker_main": {"command": "docker", "args": ["run", "mcp/grafana:main"]},
+                    "docker_edge": {"command": "docker", "args": ["run", "--mount", "src=a,dst=/b", "mcp/grafana:edge"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    errors = verify_mcp_hashes.check_pins([floating_tags])
+    joined = "\n".join(errors)
+    assert "docker_main" in joined
+    assert "docker_edge" in joined
+
+    empty_lock = tmp_path / "empty.hashes.json"
+    empty_lock.write_text(json.dumps({"schema_version": 1, "mode": "stdio", "hashes": {}}), encoding="utf-8")
+    monkeypatch.setattr(
+        verify_mcp_hashes,
+        "compute_lockfile_payload",
+        lambda **kwargs: {"schema_version": 1, "mode": "stdio", "hashes": {}},
+    )
+    hash_errors = verify_mcp_hashes.check_hashes(lockfile_path=empty_lock, local_only=True)
+    assert hash_errors
+    assert "zero" in "\n".join(hash_errors).lower() or "empty" in "\n".join(hash_errors).lower()

@@ -25,12 +25,13 @@ DEFAULT_PIN_FILES = [
 
 _VERSION_AT_RE = re.compile(r"^(@[^/]+/[^@]+|[^@/]+)@(\d+\.\d+\.\d+(?:[-+.\w]+)?)$")
 _DOCKER_PINNED_IMAGE_RE = re.compile(
-    r"^(?:[^\s:=]+(?::\d+)?/)?[^\s:@]+(?:/[^\s:@]+)*:(?!latest$)[^\s:@]+$"
-    r"|^[^\s@]+@sha256:[0-9a-fA-F]{64}$"
+    r"^(?:[^\s:=]+(?::\d+)?/)?[a-z0-9._-]+(?:/[a-z0-9._-]+)*:v?\d+\.\d+\.\d+(?:[-+.\w]+)?$"
+    r"|^(?:[^\s:=]+(?::\d+)?/)?[a-z0-9._-]+(?:/[a-z0-9._-]+)*@sha256:[0-9a-fA-F]{64}$"
 )
 _DOCKER_VALUE_FLAGS = {
     "-e", "--env", "-v", "--volume", "-p", "--publish", "-w", "--workdir",
-    "-u", "--user", "-m", "--memory", "--cpus", "--name", "--network", "--entrypoint",
+    "-u", "--user", "-m", "--memory", "--cpus", "--name", "--network",
+    "--entrypoint", "--mount", "--env-file", "--label",
 }
 
 
@@ -122,6 +123,8 @@ def check_hashes(
 
     expected = json.loads(lockfile_path.read_text(encoding="utf-8"))
     expected_hashes = expected.get("hashes", {})
+    if not expected_hashes:
+        return [f"{lockfile_path}: lockfile contains zero hash entries"]
     actual = compute_lockfile_payload(local_only=local_only)
     actual_hashes = actual.get("hashes", {})
 
