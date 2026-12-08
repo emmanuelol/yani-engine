@@ -84,3 +84,11 @@ class TaskBatchPayload(BaseModel):
     tasks: list[TaskBatchItem] = Field(
         ..., min_length=1, description="Batch of tasks to register"
     )
+
+
+class Wave(BaseModel):
+    tasks: list[Dict[str, Any]] = Field(default_factory=list)
+    wave_type: Literal["semantic_llm", "mechanical_rewrite"] = "semantic_llm"
+    pattern: Optional[str] = None
+    rewrite: Optional[str] = None
+    language: str = "python"

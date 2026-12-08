@@ -29,7 +29,9 @@ Concurrency contract:
 import asyncio
 import glob
 import os
-from typing import TYPE_CHECKING
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
@@ -159,6 +161,96 @@ class WaveExecutor:
                     journal=getattr(orch, "journal", None),
                     session_id=getattr(orch, "active_session_id", None),
                 )
+            if hasattr(orch, "compact_at_wave_boundary"):
+                await orch.compact_at_wave_boundary(wave_index=wave_index)
+
+    async def execute_mechanical_rewrite_wave(
+        self,
+        *,
+        pattern: str,
+        rewrite: str,
+        files: list[str],
+        worktree_path: Path | str | None = None,
+        language: str = "python",
+    ) -> dict[str, Any]:
+        """Execute a mechanical_rewrite wave via ast-grep-py with 0 LLM tokens."""
+        from ast_grep_py import SgRoot
+
+        root = Path(worktree_path) if worktree_path is not None else Path.cwd()
+        modified_files: list[str] = []
+        pre_sources: dict[str, str] = {}
+        post_sources: dict[str, str] = {}
+
+        for rel in files:
+            fpath = root / rel
+            if not fpath.is_file():
+                continue
+            orig = fpath.read_text(encoding="utf-8")
+            sg = SgRoot(orig, language)
+            node_root = sg.root()
+            matches = node_root.find_all(pattern=pattern)
+            if not matches:
+                continue
+
+            def _render_rewrite(m_node: Any, tmpl: str) -> str:
+                def _sub(match_obj: re.Match[str]) -> str:
+                    var_name = match_obj.group(1)
+                    captured = m_node.get_match(var_name)
+                    return captured.text() if captured is not None else match_obj.group(0)
+
+                return re.sub(r"\$([A-Z_][A-Z0-9_]*)", _sub, tmpl)
+
+            edits = [m.replace(_render_rewrite(m, rewrite)) for m in matches]
+            new_src = node_root.commit_edits(edits)
+            if new_src != orig:
+                pre_sources[rel] = orig
+                post_sources[rel] = new_src
+                fpath.write_text(new_src, encoding="utf-8")
+                modified_files.append(rel)
+
+        orch = self._orch
+        if modified_files:
+            tmp_dir = root / ".yani" / "tmp"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            staged_paths: list[str] = []
+            for rel in modified_files:
+                tmp_file = tmp_dir / (rel.replace("/", "__") + ".tmp")
+                tmp_file.write_text(post_sources[rel], encoding="utf-8")
+                staged_paths.append(str(tmp_file))
+            await batch_diff_review(
+                staged_paths,
+                journal=getattr(orch, "journal", None),
+                session_id=getattr(orch, "active_session_id", None),
+            )
+
+            lsp_active = bool(getattr(orch, "lsp_enabled", False)) or (
+                "mcp_language_server" in (getattr(orch, "mcp_sessions", {}) or {})
+            )
+            if lsp_active:
+                from yani_engine.core.task_executor import (
+                    _compute_import_dependents,
+                    run_scoped_diagnostics_sweep,
+                )
+
+                edited_set = set(modified_files)
+                direct_deps, transitive_deps = _compute_import_dependents(edited_set, root)
+                has_err, digest = await run_scoped_diagnostics_sweep(
+                    orch,
+                    edited_files=edited_set,
+                    direct_dependents=direct_deps,
+                    transitive_dependents=transitive_deps,
+                    pre_sources=pre_sources,
+                    post_sources=post_sources,
+                    lsp_enabled=True,
+                )
+                if has_err:
+                    raise RuntimeError(f"Mechanical rewrite diagnostics failed:\n{digest}")
+
+        return {
+            "wave_type": "mechanical_rewrite",
+            "llm_tokens": 0,
+            "modified_files": modified_files,
+        }
 
     # ------------------------------------------------------------------
     # Internal: run a single wave under a Rich progress bar

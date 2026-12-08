@@ -107,3 +107,58 @@ async def test_wave_planner(tmp_path, monkeypatch):
     assert "T-006" not in all_task_ids
     assert "T-007" in all_task_ids
     assert "T-009" in all_task_ids
+
+
+def test_wave_model_supports_mechanical_rewrite_type():
+    from yani_engine.core.types import Wave
+
+    default_wave = Wave(tasks=[{"id": "T-1"}])
+    assert default_wave.wave_type == "semantic_llm"
+    mech_wave = Wave(
+        tasks=[{"id": "T-2"}],
+        wave_type="mechanical_rewrite",
+        pattern="old_fn($X)",
+        rewrite="new_fn($X)",
+    )
+    assert mech_wave.wave_type == "mechanical_rewrite"
+
+
+@pytest.mark.asyncio
+async def test_mechanical_rewrite_wave_transforms_ast_with_zero_llm_calls(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from yani_engine.core.executor import WaveExecutor
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.py").write_text("res = old_call(1, 2)\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("out = old_call(x, y)\n", encoding="utf-8")
+
+    orch = LLMOrchestrator()
+    orch.provider = MagicMock()
+    orch.provider.send_message = AsyncMock()
+    orch.providers = {"cloud": orch.provider}
+
+    with patch("yani_engine.core.executor.batch_diff_review", new_callable=AsyncMock) as mock_diff_gate:
+        summary = await WaveExecutor(orch).execute_mechanical_rewrite_wave(
+            pattern="old_call($A, $B)",
+            rewrite="new_call($A, $B)",
+            files=["a.py", "b.py"],
+            worktree_path=tmp_path,
+            language="python",
+        )
+
+    assert summary["llm_tokens"] == 0
+    assert summary["modified_files"] == ["a.py", "b.py"]
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "res = new_call(1, 2)\n"
+    assert (tmp_path / "b.py").read_text(encoding="utf-8") == "out = new_call(x, y)\n"
+    orch.provider.send_message.assert_not_awaited()
+    mock_diff_gate.assert_awaited_once()
+
+
+def test_gate_core_ast_grep_policy_runner_handles_missing_sg(tmp_path, monkeypatch):
+    from yani_engine.core._gate_core import run_ast_grep_policy
+
+    monkeypatch.setattr("yani_engine.core._gate_core.shutil.which", lambda _name: None)
+    res = run_ast_grep_policy(tmp_path)
+    assert res.gate == "ast_grep_policy"
+    assert res.status == "skipped_missing_tool"
+    assert res.blocking is False
