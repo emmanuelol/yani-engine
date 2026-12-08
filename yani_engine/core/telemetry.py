@@ -41,6 +41,13 @@ _MCP_DURATION_HISTOGRAM = None
 _CIRCUIT_BREAKER_COUNTER = None
 _CONSENSUS_DISAGREEMENT_COUNTER = None
 _CONSENSUS_DISAGREEMENT_TOTAL = 0
+_PLANE_T_INPUT_COUNTER = None
+_PLANE_T_OUTPUT_COUNTER = None
+_PLANE_T_CACHE_READ_COUNTER = None
+_PLANE_T_CACHE_WRITE_COUNTER = None
+_PLANE_T_SCHEMA_HISTOGRAM = None
+_PLANE_T_CACHE_HIT_RATIO_HISTOGRAM = None
+_WAVE_TOKEN_METRICS: Dict[str, Dict[str, Any]] = {}
 
 
 def bind_journal_session(journal: Optional[Any], session_id: Optional[str]) -> None:
@@ -87,8 +94,11 @@ def init_telemetry(
     """
     global _TRACER_PROVIDER, _METER_PROVIDER, _IS_INITIALIZED
     global _TOKEN_COUNTER, _LLM_LATENCY_HISTOGRAM, _MCP_DURATION_HISTOGRAM, _CIRCUIT_BREAKER_COUNTER
-    global _CONSENSUS_DISAGREEMENT_TOTAL
+    global _CONSENSUS_DISAGREEMENT_TOTAL, _WAVE_TOKEN_METRICS
+    global _PLANE_T_INPUT_COUNTER, _PLANE_T_OUTPUT_COUNTER, _PLANE_T_CACHE_READ_COUNTER
+    global _PLANE_T_CACHE_WRITE_COUNTER, _PLANE_T_SCHEMA_HISTOGRAM, _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM, _WAVE_TOKEN_METRICS
     _CONSENSUS_DISAGREEMENT_TOTAL = 0
+    _WAVE_TOKEN_METRICS = {}
 
     # 1. Configure structlog
     processors = [
@@ -182,6 +192,38 @@ def init_telemetry(
         unit="1",
         description="Symmetric difference count between AST and LSP blast-radius symbol sets",
     )
+    global _PLANE_T_INPUT_COUNTER, _PLANE_T_OUTPUT_COUNTER, _PLANE_T_CACHE_READ_COUNTER
+    global _PLANE_T_CACHE_WRITE_COUNTER, _PLANE_T_SCHEMA_HISTOGRAM, _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM
+    _PLANE_T_INPUT_COUNTER = meter.create_counter(
+        name="yani.tokens.input",
+        unit="tokens",
+        description="Uncached input tokens per wave",
+    )
+    _PLANE_T_OUTPUT_COUNTER = meter.create_counter(
+        name="yani.tokens.output",
+        unit="tokens",
+        description="Output tokens per wave",
+    )
+    _PLANE_T_CACHE_READ_COUNTER = meter.create_counter(
+        name="yani.tokens.cache_read",
+        unit="tokens",
+        description="Prompt-cache read tokens per wave",
+    )
+    _PLANE_T_CACHE_WRITE_COUNTER = meter.create_counter(
+        name="yani.tokens.cache_write",
+        unit="tokens",
+        description="Prompt-cache write tokens per wave",
+    )
+    _PLANE_T_SCHEMA_HISTOGRAM = meter.create_histogram(
+        name="yani.tokens.schema_per_turn",
+        unit="tokens",
+        description="Tool schema tokens per turn",
+    )
+    _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM = meter.create_histogram(
+        name="yani.cache.hit_ratio",
+        unit="1",
+        description="Prompt cache hit ratio cache_read / max(input + cache_read, 1)",
+    )
 
     _IS_INITIALIZED = True
     get_logger().info("OpenTelemetry initialized", service_name=service_name, endpoint=otlp_endpoint)
@@ -191,7 +233,9 @@ def shutdown_telemetry() -> None:
     """Flushes and shuts down active TracerProvider and MeterProvider."""
     global _TRACER_PROVIDER, _METER_PROVIDER, _IS_INITIALIZED
     global _TOKEN_COUNTER, _LLM_LATENCY_HISTOGRAM, _MCP_DURATION_HISTOGRAM, _CIRCUIT_BREAKER_COUNTER
-    global _CONSENSUS_DISAGREEMENT_TOTAL
+    global _CONSENSUS_DISAGREEMENT_TOTAL, _WAVE_TOKEN_METRICS
+    global _PLANE_T_INPUT_COUNTER, _PLANE_T_OUTPUT_COUNTER, _PLANE_T_CACHE_READ_COUNTER
+    global _PLANE_T_CACHE_WRITE_COUNTER, _PLANE_T_SCHEMA_HISTOGRAM, _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM
     if _TRACER_PROVIDER is not None:
         try:
             _TRACER_PROVIDER.shutdown()
@@ -211,6 +255,13 @@ def shutdown_telemetry() -> None:
     _MCP_DURATION_HISTOGRAM = None
     _CIRCUIT_BREAKER_COUNTER = None
     _CONSENSUS_DISAGREEMENT_TOTAL = 0
+    _PLANE_T_INPUT_COUNTER = None
+    _PLANE_T_OUTPUT_COUNTER = None
+    _PLANE_T_CACHE_READ_COUNTER = None
+    _PLANE_T_CACHE_WRITE_COUNTER = None
+    _PLANE_T_SCHEMA_HISTOGRAM = None
+    _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM = None
+    _WAVE_TOKEN_METRICS = {}
     _IS_INITIALIZED = False
 
 
@@ -306,3 +357,58 @@ def record_consensus_disagreement(count: int) -> int:
 
 def get_consensus_disagreement_total() -> int:
     return _CONSENSUS_DISAGREEMENT_TOTAL
+
+
+def record_wave_token_metrics(
+    wave_id: str,
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    schema_tokens: int = 0,
+) -> Dict[str, Any]:
+    """Record Plane-T token/cache metrics per wave with zero-division safe hit_ratio."""
+    bucket = _WAVE_TOKEN_METRICS.setdefault(
+        wave_id,
+        {
+            "input": 0,
+            "output": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "schema_per_turn": 0,
+            "hit_ratio": 0.0,
+        },
+    )
+    in_tok = max(int(input_tokens), 0)
+    out_tok = max(int(output_tokens), 0)
+    cr_tok = max(int(cache_read_tokens), 0)
+    cw_tok = max(int(cache_write_tokens), 0)
+    sch_tok = max(int(schema_tokens), 0)
+
+    bucket["input"] += in_tok
+    bucket["output"] += out_tok
+    bucket["cache_read"] += cr_tok
+    bucket["cache_write"] += cw_tok
+    bucket["schema_per_turn"] = sch_tok if sch_tok > 0 else bucket["schema_per_turn"]
+    bucket["hit_ratio"] = bucket["cache_read"] / max(bucket["input"] + bucket["cache_read"], 1)
+
+    attrs = {"wave.id": wave_id}
+    if _PLANE_T_INPUT_COUNTER is not None and in_tok > 0:
+        _PLANE_T_INPUT_COUNTER.add(in_tok, attrs)
+    if _PLANE_T_OUTPUT_COUNTER is not None and out_tok > 0:
+        _PLANE_T_OUTPUT_COUNTER.add(out_tok, attrs)
+    if _PLANE_T_CACHE_READ_COUNTER is not None and cr_tok > 0:
+        _PLANE_T_CACHE_READ_COUNTER.add(cr_tok, attrs)
+    if _PLANE_T_CACHE_WRITE_COUNTER is not None and cw_tok > 0:
+        _PLANE_T_CACHE_WRITE_COUNTER.add(cw_tok, attrs)
+    if _PLANE_T_SCHEMA_HISTOGRAM is not None and sch_tok > 0:
+        _PLANE_T_SCHEMA_HISTOGRAM.record(sch_tok, attrs)
+    if _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM is not None:
+        _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM.record(bucket["hit_ratio"], attrs)
+
+    return dict(bucket)
+
+
+def get_wave_token_metrics() -> Dict[str, Dict[str, Any]]:
+    return {k: dict(v) for k, v in _WAVE_TOKEN_METRICS.items()}

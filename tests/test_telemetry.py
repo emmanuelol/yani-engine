@@ -205,3 +205,71 @@ def test_consensus_disagreement_counter_increments():
     after = record_consensus_disagreement(3)
     assert after == before + 3
 
+
+def test_plane_t_token_and_cache_hit_ratio_metrics_zero_division_safe():
+    from yani_engine.core.telemetry import (
+        get_wave_token_metrics,
+        record_wave_token_metrics,
+    )
+
+    init_telemetry(service_name="test-plane-t", enable_telemetry=True)
+    zero_snap = record_wave_token_metrics(
+        wave_id="wave-0",
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        schema_tokens=0,
+    )
+    assert zero_snap["hit_ratio"] == 0.0
+
+    snap = record_wave_token_metrics(
+        wave_id="wave-1",
+        input_tokens=200,
+        output_tokens=50,
+        cache_read_tokens=800,
+        cache_write_tokens=100,
+        schema_tokens=300,
+    )
+    assert snap["input"] == 200
+    assert snap["output"] == 50
+    assert snap["cache_read"] == 800
+    assert snap["cache_write"] == 100
+    assert snap["schema_per_turn"] == 300
+    assert snap["hit_ratio"] == pytest.approx(0.8)
+
+    all_waves = get_wave_token_metrics()
+    assert "wave-1" in all_waves
+    assert all_waves["wave-1"]["hit_ratio"] == pytest.approx(0.8)
+
+
+def test_agent_runner_records_plane_t_cache_metrics():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from yani_engine.core.agent_loop import AgentRunner
+    from yani_engine.core.orchestrator import BudgetManager
+    from yani_engine.core.telemetry import get_wave_token_metrics
+
+    init_telemetry(service_name="test-runner-cache", enable_telemetry=True)
+    mock_orch = MagicMock()
+    mock_orch.model = "claude-sonnet-4-5"
+    mock_orch.budget_manager = BudgetManager("")
+    mock_orch.gemini_tools = []
+    runner = AgentRunner(mock_orch)
+
+    resp = SimpleNamespace(
+        text="ok",
+        usage=SimpleNamespace(
+            input_tokens=100,
+            cache_creation_input_tokens=50,
+            cache_read_input_tokens=300,
+            output_tokens=40,
+        ),
+    )
+    runner._record_tokens(resp, "hi", wave_id="wave-test", schema_tokens=120)
+    metrics_by_wave = get_wave_token_metrics()
+    assert metrics_by_wave["wave-test"]["cache_read"] == 300
+    assert metrics_by_wave["wave-test"]["cache_write"] == 50
+    assert metrics_by_wave["wave-test"]["schema_per_turn"] == 120
+    assert metrics_by_wave["wave-test"]["hit_ratio"] == pytest.approx(0.75)
+

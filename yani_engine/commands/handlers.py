@@ -441,6 +441,19 @@ async def handle_report(orchestrator: "LLMOrchestrator", args: list) -> None:
     lines.append(
         "- Engine Mechanism: Dynamic Tool Filtering & Sliced Memory Ingestion\n"
     )
+    from yani_engine.core.telemetry import get_wave_token_metrics
+
+    wave_metrics = get_wave_token_metrics()
+    if wave_metrics:
+        lines.append("### Per-Wave Token & Cache Metrics\n")
+        lines.append("| Wave | Input | Output | Cache Read | Cache Write | Schema/Turn | Cache Hit Ratio |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for w_id, m in sorted(wave_metrics.items()):
+            lines.append(
+                f"| {w_id} | {m['input']} | {m['output']} | {m['cache_read']} | "
+                f"{m['cache_write']} | {m['schema_per_turn']} | {m['hit_ratio']:.2%} |"
+            )
+        lines.append("")
     lines.append("---\n")
     lines.append("## Recommended Next Steps\n")
     if pending_tasks:
