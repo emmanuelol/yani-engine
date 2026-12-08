@@ -377,3 +377,32 @@ class WavePlanner:
                 completed_task_ids.add(t['id'])
                 
         return waves
+
+    def decompose_over_ceiling_wave(
+        self,
+        wave: list[dict],
+        *,
+        ceiling_tokens: int = 48000,
+    ) -> list[list[dict]]:
+        """Split an over-ceiling wave into sub-waves each <= ceiling_tokens (fail-closed)."""
+        if ceiling_tokens <= 0:
+            raise DependencyGraphError(f"Invalid ceiling_tokens: {ceiling_tokens}")
+        sub_waves: list[list[dict]] = []
+        current: list[dict] = []
+        current_tokens = 0
+        for task in wave:
+            est = int(task.get("estimated_tokens") or 8000)
+            if est > ceiling_tokens:
+                raise DependencyGraphError(
+                    f"Single task {task.get('id', 'unknown')} ({est} tokens) exceeds ceiling {ceiling_tokens}"
+                )
+            if current and current_tokens + est > ceiling_tokens:
+                sub_waves.append(current)
+                current = [task]
+                current_tokens = est
+            else:
+                current.append(task)
+                current_tokens += est
+        if current:
+            sub_waves.append(current)
+        return sub_waves
