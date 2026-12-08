@@ -49,6 +49,28 @@ if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
 
 
+_ELLIPSIS_META_RE = re.compile(r"\$\$\$([A-Z_][A-Z0-9_]*)")
+_SINGLE_META_RE = re.compile(r"\$([A-Z_][A-Z0-9_]*)")
+
+
+def _render_rewrite(m_node: Any, tmpl: str, orig_bytes: bytes) -> str:
+    """Render $$$VAR multi-node ellipsis and $VAR single-node metavariables."""
+    def _sub_multi(match_obj: re.Match[str]) -> str:
+        nodes = m_node.get_multiple_matches(match_obj.group(1))
+        if not nodes:
+            return ""
+        start = nodes[0].range().start.index
+        end = nodes[-1].range().end.index
+        return orig_bytes[start:end].decode("utf-8")
+
+    def _sub_single(match_obj: re.Match[str]) -> str:
+        captured = m_node.get_match(match_obj.group(1))
+        return captured.text() if captured is not None else match_obj.group(0)
+
+    rendered = _ELLIPSIS_META_RE.sub(_sub_multi, tmpl)
+    return _SINGLE_META_RE.sub(_sub_single, rendered)
+
+
 class WaveExecutor:
     """
     Drives the pending-task wave execution loop.
@@ -144,23 +166,52 @@ class WaveExecutor:
             wave_index += 1
             wave_i = wave_index - 1
 
-            print(f"Starting execution wave {wave_index} with {len(wave)} tasks...")
-            before_tmps = set(glob.glob(".yani/tmp/*.tmp"))
-
-            try:
-                await self._run_wave(wave, wave_i, len(waves), max_parallel)
-            except BudgetExhaustedException:
-                await orch._graceful_shutdown()
-                break
-
-            after_tmps = set(glob.glob(".yani/tmp/*.tmp"))
-            wave_tmps = list(after_tmps - before_tmps)
-            if wave_tmps:
-                await batch_diff_review(
-                    wave_tmps,
-                    journal=getattr(orch, "journal", None),
-                    session_id=getattr(orch, "active_session_id", None),
+            if (
+                len(wave) == 1
+                and wave[0].get("wave_type") == "mechanical_rewrite"
+            ):
+                spec = wave[0]
+                print(f"Starting mechanical_rewrite wave {wave_index}...")
+                await self.execute_mechanical_rewrite_wave(
+                    pattern=spec["pattern"],
+                    rewrite=spec["rewrite"],
+                    files=spec.get("files", []),
+                    worktree_path=spec.get("worktree_path"),
+                    language=spec.get("language", "python"),
                 )
+                if hasattr(orch, "compact_at_wave_boundary"):
+                    await orch.compact_at_wave_boundary(wave_index=wave_index)
+                continue
+
+            from yani_engine.core.orchestrator import WaveInputCeilingError
+
+            sub_waves: list[list] = [wave]
+            if hasattr(orch, "build_fresh_wave_context"):
+                try:
+                    await orch.build_fresh_wave_context(wave_index=wave_index, tasks=wave)
+                except WaveInputCeilingError:
+                    sub_waves = planner.decompose_over_ceiling_wave(wave)
+                    for sub_wave in sub_waves:
+                        await orch.build_fresh_wave_context(wave_index=wave_index, tasks=sub_wave)
+
+            for sub_wave in sub_waves:
+                print(f"Starting execution wave {wave_index} with {len(sub_wave)} tasks...")
+                before_tmps = set(glob.glob(".yani/tmp/*.tmp"))
+
+                try:
+                    await self._run_wave(sub_wave, wave_i, len(waves), max_parallel)
+                except BudgetExhaustedException:
+                    await orch._graceful_shutdown()
+                    return
+
+                after_tmps = set(glob.glob(".yani/tmp/*.tmp"))
+                wave_tmps = list(after_tmps - before_tmps)
+                if wave_tmps:
+                    await batch_diff_review(
+                        wave_tmps,
+                        journal=getattr(orch, "journal", None),
+                        session_id=getattr(orch, "active_session_id", None),
+                    )
             if hasattr(orch, "compact_at_wave_boundary"):
                 await orch.compact_at_wave_boundary(wave_index=wave_index)
 
@@ -176,40 +227,61 @@ class WaveExecutor:
         """Execute a mechanical_rewrite wave via ast-grep-py with 0 LLM tokens."""
         from ast_grep_py import SgRoot
 
-        root = Path(worktree_path) if worktree_path is not None else Path.cwd()
+        root = (Path(worktree_path) if worktree_path is not None else Path.cwd()).resolve()
         modified_files: list[str] = []
         pre_sources: dict[str, str] = {}
         post_sources: dict[str, str] = {}
 
         for rel in files:
-            fpath = root / rel
-            if not fpath.is_file():
+            fpath = (root / rel).resolve()
+            if not fpath.is_relative_to(root) or not fpath.is_file():
                 continue
             orig = fpath.read_text(encoding="utf-8")
+            orig_bytes = orig.encode("utf-8")
             sg = SgRoot(orig, language)
             node_root = sg.root()
             matches = node_root.find_all(pattern=pattern)
             if not matches:
                 continue
 
-            def _render_rewrite(m_node: Any, tmpl: str) -> str:
-                def _sub(match_obj: re.Match[str]) -> str:
-                    var_name = match_obj.group(1)
-                    captured = m_node.get_match(var_name)
-                    return captured.text() if captured is not None else match_obj.group(0)
-
-                return re.sub(r"\$([A-Z_][A-Z0-9_]*)", _sub, tmpl)
-
-            edits = [m.replace(_render_rewrite(m, rewrite)) for m in matches]
+            edits = [m.replace(_render_rewrite(m, rewrite, orig_bytes)) for m in matches]
             new_src = node_root.commit_edits(edits)
             if new_src != orig:
                 pre_sources[rel] = orig
                 post_sources[rel] = new_src
-                fpath.write_text(new_src, encoding="utf-8")
                 modified_files.append(rel)
 
         orch = self._orch
         if modified_files:
+            lsp_active = bool(getattr(orch, "lsp_enabled", False)) or (
+                "mcp_language_server" in (getattr(orch, "mcp_sessions", {}) or {})
+            )
+            if lsp_active:
+                from yani_engine.core.task_executor import (
+                    _compute_import_dependents,
+                    run_scoped_diagnostics_sweep,
+                )
+
+                try:
+                    for rel in modified_files:
+                        (root / rel).write_text(post_sources[rel], encoding="utf-8")
+                    edited_set = set(modified_files)
+                    direct_deps, transitive_deps = _compute_import_dependents(edited_set, root)
+                    has_err, digest = await run_scoped_diagnostics_sweep(
+                        orch,
+                        edited_files=edited_set,
+                        direct_dependents=direct_deps,
+                        transitive_dependents=transitive_deps,
+                        pre_sources=pre_sources,
+                        post_sources=post_sources,
+                        lsp_enabled=True,
+                    )
+                    if has_err:
+                        raise RuntimeError(f"Mechanical rewrite diagnostics failed:\n{digest}")
+                finally:
+                    for rel, orig in pre_sources.items():
+                        (root / rel).write_text(orig, encoding="utf-8")
+
             tmp_dir = root / ".yani" / "tmp"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             staged_paths: list[str] = []
@@ -222,29 +294,6 @@ class WaveExecutor:
                 journal=getattr(orch, "journal", None),
                 session_id=getattr(orch, "active_session_id", None),
             )
-
-            lsp_active = bool(getattr(orch, "lsp_enabled", False)) or (
-                "mcp_language_server" in (getattr(orch, "mcp_sessions", {}) or {})
-            )
-            if lsp_active:
-                from yani_engine.core.task_executor import (
-                    _compute_import_dependents,
-                    run_scoped_diagnostics_sweep,
-                )
-
-                edited_set = set(modified_files)
-                direct_deps, transitive_deps = _compute_import_dependents(edited_set, root)
-                has_err, digest = await run_scoped_diagnostics_sweep(
-                    orch,
-                    edited_files=edited_set,
-                    direct_dependents=direct_deps,
-                    transitive_dependents=transitive_deps,
-                    pre_sources=pre_sources,
-                    post_sources=post_sources,
-                    lsp_enabled=True,
-                )
-                if has_err:
-                    raise RuntimeError(f"Mechanical rewrite diagnostics failed:\n{digest}")
 
         return {
             "wave_type": "mechanical_rewrite",

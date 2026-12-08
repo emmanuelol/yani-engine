@@ -75,3 +75,48 @@ async def test_over_ceiling_wave_fails_closed_and_decomposes(tmp_path, monkeypat
     for sw in sub_waves:
         assert sum(t["estimated_tokens"] for t in sw) <= 48000
 
+
+@pytest.mark.asyncio
+async def test_wave_executor_dispatches_mechanical_and_splits_over_ceiling(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from yani_engine.core.executor import WaveExecutor
+    from yani_engine.core.orchestrator import LLMOrchestrator, WaveInputCeilingError
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "memory.md").write_text("# Memory\n", encoding="utf-8")
+    (tmp_path / "target.py").write_text("x = old_fn(1, 2)\n", encoding="utf-8")
+
+    orch = LLMOrchestrator()
+    orch._graceful_shutdown = AsyncMock()
+    orch.compact_at_wave_boundary = AsyncMock()
+    orch.build_fresh_wave_context = AsyncMock(
+        side_effect=[WaveInputCeilingError("over ceiling"), {"prompt": "ok", "worker_history": []}, {"prompt": "ok", "worker_history": []}]
+    )
+
+    mech_wave = [
+        {
+            "id": "T-001",
+            "title": "Mechanical",
+            "wave_type": "mechanical_rewrite",
+            "pattern": "old_fn($$$A)",
+            "rewrite": "new_fn($$$A)",
+            "files": ["target.py"],
+        }
+    ]
+    semantic_wave = [
+        {"id": "T-002", "title": "A", "estimated_tokens": 30000, "outputs": ["a.py"]},
+        {"id": "T-003", "title": "B", "estimated_tokens": 30000, "outputs": ["b.py"]},
+    ]
+
+    executor = WaveExecutor(orch)
+    executor._run_wave = AsyncMock()
+
+    with patch("yani_engine.core.planner.WavePlanner.get_pending_waves", new_callable=AsyncMock, side_effect=[[mech_wave], [semantic_wave], []]), \
+         patch("yani_engine.core.state.OrphanRecoveryScanner.run", new_callable=AsyncMock):
+        await executor.execute_pending_waves([])
+
+    assert (tmp_path / "target.py").read_text(encoding="utf-8") == "x = new_fn(1, 2)\n"
+    # Semantic wave hit WaveInputCeilingError -> decomposed into 2 sub-waves, NOT graceful shutdown!
+    orch._graceful_shutdown.assert_not_awaited()
+    assert executor._run_wave.await_count == 2
+
