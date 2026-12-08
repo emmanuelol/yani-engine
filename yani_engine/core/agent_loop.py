@@ -267,6 +267,19 @@ class AgentRunner:
         print("\n📡 [NETWORK] Dispatching payload to LLM... (Awaiting response)")
         t0 = time.time()
 
+        raw_wave_id = (
+            chat_session.get("_yani_wave_id")
+            if isinstance(chat_session, dict)
+            else getattr(chat_session, "_yani_wave_id", None)
+        ) or getattr(o, "active_wave_id", None)
+        wave_id = raw_wave_id if isinstance(raw_wave_id, str) and raw_wave_id.strip() else None
+        active_tools = (
+            chat_session.get("tools", [])
+            if isinstance(chat_session, dict)
+            else getattr(chat_session, "_yani_tools", [])
+        ) or getattr(o, "gemini_tools", [])
+        schema_tokens = len(str(active_tools)) // 4
+
         response = await self._send_message_with_backoff(
             chat_session,
             initial_payload,
@@ -274,7 +287,12 @@ class AgentRunner:
             task_id=task_id,
             session_id=session_id,
         )
-        self._record_tokens(response, initial_payload)
+        self._record_tokens(
+            response,
+            initial_payload,
+            wave_id=wave_id,
+            schema_tokens=schema_tokens,
+        )
         self._record_llm_turn(response, active_provider, task_id, session_id=session_id)
 
         print(f"⏱️ [NETWORK] LLM responded in {time.time() - t0:.1f}s")
@@ -455,7 +473,12 @@ class AgentRunner:
                         "[bold yellow]Context optimization: Skipped pruning (no safe boundary found or under max)..."
                     )
 
-            self._record_tokens(response, parts)
+            self._record_tokens(
+                response,
+                parts,
+                wave_id=wave_id,
+                schema_tokens=schema_tokens,
+            )
             self._record_llm_turn(response, active_provider, task_id, session_id=session_id)
             try:
                 o.budget_manager.check_and_harvest()

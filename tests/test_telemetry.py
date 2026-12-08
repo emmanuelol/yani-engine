@@ -273,3 +273,73 @@ def test_agent_runner_records_plane_t_cache_metrics():
     assert metrics_by_wave["wave-test"]["schema_per_turn"] == 120
     assert metrics_by_wave["wave-test"]["hit_ratio"] == pytest.approx(0.75)
 
+
+@pytest.mark.asyncio
+async def test_agent_runner_run_with_tools_passes_wave_id_and_schema_tokens():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from yani_engine.core.agent_loop import AgentRunner
+    from yani_engine.core.telemetry import get_wave_token_metrics
+
+    init_telemetry(service_name="test-run-with-tools-metrics", enable_telemetry=True)
+    mock_orch = MagicMock()
+    mock_orch.model = "claude-sonnet-4-5"
+    mock_orch.gemini_tools = []
+    mock_orch.active_wave_id = None
+    mock_orch.journal = None
+    mock_orch.budget_manager.add_tokens = MagicMock()
+    mock_orch.budget_manager.check_and_harvest = MagicMock()
+
+    runner = AgentRunner(mock_orch)
+    resp1 = SimpleNamespace(
+        text="calling tool",
+        usage=SimpleNamespace(input_tokens=50, cache_creation_input_tokens=10, cache_read_input_tokens=100, output_tokens=20),
+    )
+    resp2 = SimpleNamespace(
+        text="done",
+        usage=SimpleNamespace(input_tokens=30, cache_creation_input_tokens=0, cache_read_input_tokens=150, output_tokens=15),
+    )
+    provider = MagicMock()
+    provider.send_message = AsyncMock(side_effect=[resp1, resp2])
+    provider.parse_tool_calls = MagicMock(side_effect=[[{"id": "c1", "name": "missing_tool", "args": {}}], []])
+    provider.format_tool_error = MagicMock(return_value={"type": "tool_result", "content": "err"})
+    provider.prune_history = AsyncMock(side_effect=lambda s, _m: (s, False))
+
+    chat_session = {"_yani_wave_id": "wave-42", "tools": [{"name": "read_file", "description": "Read a file"}]}
+    await runner._run_with_tools(chat_session, "go", provider, task_id="T-1")
+
+    waves = get_wave_token_metrics()
+    assert "wave-42" in waves
+    assert "session" not in waves
+    assert waves["wave-42"]["input"] == 80
+    assert waves["wave-42"]["cache_read"] == 250
+    assert waves["wave-42"]["schema_per_turn"] > 0
+
+
+def test_wave_token_metrics_persist_and_guard_zero_token_histogram(tmp_path):
+    from unittest.mock import MagicMock
+    from yani_engine.core.telemetry import (
+        bind_journal_session,
+        get_wave_token_metrics,
+        record_wave_token_metrics,
+    )
+
+    init_telemetry(service_name="test-persist", enable_telemetry=True)
+    mock_journal = MagicMock()
+    bind_journal_session(mock_journal, "S-test")
+    try:
+        record_wave_token_metrics("wave-zero", input_tokens=0, cache_read_tokens=0)
+        record_wave_token_metrics("wave-9", input_tokens=100, cache_read_tokens=300, evidence_dir=tmp_path / ".yani" / "evidence")
+        assert any(
+            call.args[1] == "wave_token_metrics"
+            for call in mock_journal.enqueue_event.call_args_list
+        )
+    finally:
+        bind_journal_session(None, None)
+
+    shutdown_telemetry()
+    # Cross-process recovery from .yani/evidence/ when in-memory dict was cleared
+    recovered = get_wave_token_metrics(evidence_dir=tmp_path / ".yani" / "evidence")
+    assert recovered["wave-9"]["cache_read"] == 300
+    assert recovered["wave-9"]["hit_ratio"] == pytest.approx(0.75)
+

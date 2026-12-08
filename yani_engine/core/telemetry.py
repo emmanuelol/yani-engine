@@ -9,11 +9,13 @@ and structlog structured logging integration for yani-engine.
 from __future__ import annotations
 
 import functools
+import json
 import os
 import sys
 import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 # Structured logging
@@ -94,9 +96,10 @@ def init_telemetry(
     """
     global _TRACER_PROVIDER, _METER_PROVIDER, _IS_INITIALIZED
     global _TOKEN_COUNTER, _LLM_LATENCY_HISTOGRAM, _MCP_DURATION_HISTOGRAM, _CIRCUIT_BREAKER_COUNTER
-    global _CONSENSUS_DISAGREEMENT_TOTAL, _WAVE_TOKEN_METRICS
+    global _CONSENSUS_DISAGREEMENT_COUNTER, _CONSENSUS_DISAGREEMENT_TOTAL
     global _PLANE_T_INPUT_COUNTER, _PLANE_T_OUTPUT_COUNTER, _PLANE_T_CACHE_READ_COUNTER
-    global _PLANE_T_CACHE_WRITE_COUNTER, _PLANE_T_SCHEMA_HISTOGRAM, _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM, _WAVE_TOKEN_METRICS
+    global _PLANE_T_CACHE_WRITE_COUNTER, _PLANE_T_SCHEMA_HISTOGRAM, _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM
+    global _WAVE_TOKEN_METRICS
     _CONSENSUS_DISAGREEMENT_TOTAL = 0
     _WAVE_TOKEN_METRICS = {}
 
@@ -186,14 +189,11 @@ def init_telemetry(
         unit="events",
         description="Total count of circuit breaker status transitions",
     )
-    global _CONSENSUS_DISAGREEMENT_COUNTER
     _CONSENSUS_DISAGREEMENT_COUNTER = meter.create_counter(
         name="yani.consensus_disagreement_total",
         unit="1",
         description="Symmetric difference count between AST and LSP blast-radius symbol sets",
     )
-    global _PLANE_T_INPUT_COUNTER, _PLANE_T_OUTPUT_COUNTER, _PLANE_T_CACHE_READ_COUNTER
-    global _PLANE_T_CACHE_WRITE_COUNTER, _PLANE_T_SCHEMA_HISTOGRAM, _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM
     _PLANE_T_INPUT_COUNTER = meter.create_counter(
         name="yani.tokens.input",
         unit="tokens",
@@ -367,10 +367,12 @@ def record_wave_token_metrics(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     schema_tokens: int = 0,
+    evidence_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Record Plane-T token/cache metrics per wave with zero-division safe hit_ratio."""
+    wave_key = wave_id if isinstance(wave_id, str) and wave_id.strip() else "session"
     bucket = _WAVE_TOKEN_METRICS.setdefault(
-        wave_id,
+        wave_key,
         {
             "input": 0,
             "output": 0,
@@ -393,7 +395,7 @@ def record_wave_token_metrics(
     bucket["schema_per_turn"] = sch_tok if sch_tok > 0 else bucket["schema_per_turn"]
     bucket["hit_ratio"] = bucket["cache_read"] / max(bucket["input"] + bucket["cache_read"], 1)
 
-    attrs = {"wave.id": wave_id}
+    attrs = {"wave.id": wave_key}
     if _PLANE_T_INPUT_COUNTER is not None and in_tok > 0:
         _PLANE_T_INPUT_COUNTER.add(in_tok, attrs)
     if _PLANE_T_OUTPUT_COUNTER is not None and out_tok > 0:
@@ -404,11 +406,46 @@ def record_wave_token_metrics(
         _PLANE_T_CACHE_WRITE_COUNTER.add(cw_tok, attrs)
     if _PLANE_T_SCHEMA_HISTOGRAM is not None and sch_tok > 0:
         _PLANE_T_SCHEMA_HISTOGRAM.record(sch_tok, attrs)
-    if _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM is not None:
+    if _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM is not None and (in_tok + cr_tok) > 0:
         _PLANE_T_CACHE_HIT_RATIO_HISTOGRAM.record(bucket["hit_ratio"], attrs)
+
+    active_journal = _ACTIVE_JOURNAL_VAR.get()
+    active_sid = _ACTIVE_JOURNAL_SESSION_VAR.get()
+    if active_journal is not None and active_sid:
+        try:
+            active_journal.enqueue_event(
+                active_sid,
+                "wave_token_metrics",
+                {"wave_id": wave_key, **bucket},
+                critical=False,
+            )
+        except Exception:
+            pass
+
+    target_ev_dir = evidence_dir or (
+        Path.cwd() / ".yani" / "evidence" if (Path.cwd() / ".yani").is_dir() else None
+    )
+    if target_ev_dir is not None:
+        try:
+            target_ev_dir.mkdir(parents=True, exist_ok=True)
+            metrics_file = target_ev_dir / "wave_token_metrics.json"
+            metrics_file.write_text(json.dumps(_WAVE_TOKEN_METRICS, sort_keys=True), encoding="utf-8")
+        except (OSError, TypeError):
+            pass
 
     return dict(bucket)
 
 
-def get_wave_token_metrics() -> Dict[str, Dict[str, Any]]:
-    return {k: dict(v) for k, v in _WAVE_TOKEN_METRICS.items()}
+def get_wave_token_metrics(*, evidence_dir: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    if _WAVE_TOKEN_METRICS:
+        return {k: dict(v) for k, v in _WAVE_TOKEN_METRICS.items()}
+    target_ev_dir = evidence_dir or (Path.cwd() / ".yani" / "evidence")
+    metrics_file = target_ev_dir / "wave_token_metrics.json"
+    if metrics_file.is_file():
+        try:
+            data = json.loads(metrics_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): dict(v) for k, v in data.items() if isinstance(v, dict)}
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
