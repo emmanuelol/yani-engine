@@ -1,9 +1,12 @@
 from abc import ABC, abstractmethod
 import inspect
 import json
+import logging
 import os
+import tomllib
 import types
 import typing
+from pathlib import Path
 from typing import Any, Dict, List
 import uuid
 
@@ -11,7 +14,32 @@ from google import genai
 from google.genai.types import Part
 import httpx
 
+logger = logging.getLogger(__name__)
 DYNAMIC_MEMORY_MARKER = "\n\n# DURABLE SEMANTIC MEMORY (Knowledge Vault)\n"
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def _load_plane_t_cache_config() -> tuple[str, int]:
+    """Return (anthropic_interactive_cache_ttl, gemini_explicit_cache_min_tokens) from policy."""
+    ttl = "1h"
+    min_tokens = 4096
+    policy_path = Path.cwd() / "policies" / "yani-safety.toml"
+    if not policy_path.is_file():
+        policy_path = _REPO_ROOT / "policies" / "yani-safety.toml"
+    if policy_path.is_file():
+        try:
+            data = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+            plane_t = data.get("plane_t", {})
+            if isinstance(plane_t, dict):
+                raw_ttl = plane_t.get("anthropic_interactive_cache_ttl")
+                if isinstance(raw_ttl, str) and raw_ttl.strip():
+                    ttl = raw_ttl.strip()
+                raw_min = plane_t.get("gemini_explicit_cache_min_tokens")
+                if isinstance(raw_min, int) and raw_min > 0:
+                    min_tokens = raw_min
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            logger.warning("Failed to parse %s for [plane_t] cache config: %s", policy_path, exc)
+    return ttl, min_tokens
 
 
 def _unwrap_optional(annotation: Any) -> Any:
@@ -167,21 +195,52 @@ class GeminiProvider(AbstractLLMProvider):
         model_name: str,
         tools: List[Any],
         system_instruction: str | None = None,
+        *,
+        session_role: str = "worker",
+        allow_history_eviction: bool = True,
     ) -> Any:
+        sorted_tools = sorted(
+            tools,
+            key=lambda t: getattr(t, "__name__", str(t)),
+        )
+        _, min_tokens = _load_plane_t_cache_config()
+        est_tokens = len(system_instruction or "") // 4
+        explicit_cache_eligible = est_tokens >= min_tokens
         cfg: dict[str, Any] = {
-            "tools": tools,
+            "tools": sorted_tools,
             "automatic_function_calling": {"disable": True},
         }
         if system_instruction:
             cfg["system_instruction"] = system_instruction
+
+        if explicit_cache_eligible:
+            caches_api = getattr(getattr(self.client, "aio", None), "caches", None)
+            create_cache = getattr(caches_api, "create", None)
+            if callable(create_cache):
+                try:
+                    cached = await create_cache(
+                        model=model_name,
+                        config={
+                            "system_instruction": system_instruction,
+                            "tools": sorted_tools,
+                        },
+                    )
+                    cache_name = getattr(cached, "name", None)
+                    if cache_name:
+                        cfg["cached_content"] = cache_name
+                except Exception as exc:
+                    logger.debug("Gemini explicit context cache skipped: %s", exc)
 
         session = await self.client.aio.chats.create(
             model=model_name,
             config=cfg,
         )
         session._yani_model = model_name
-        session._yani_tools = tools
+        session._yani_tools = sorted_tools
         session._yani_system_instruction = system_instruction
+        session._yani_session_role = session_role
+        session._yani_allow_history_eviction = allow_history_eviction
+        session._yani_explicit_cache_eligible = explicit_cache_eligible
         return session
 
     async def send_message(self, session: Any, payload: str | List[Any]) -> Any:
@@ -211,6 +270,8 @@ class GeminiProvider(AbstractLLMProvider):
         return part
 
     async def prune_history(self, session: Any, max_turns: int) -> tuple[Any, bool]:
+        if not getattr(session, "_yani_allow_history_eviction", True):
+            return session, False
         history = getattr(session, "history", None) or getattr(session, "_history", None)
         if history is None and hasattr(session, "get_history") and callable(session.get_history):
             history = session.get_history()
@@ -351,8 +412,21 @@ class AnthropicProvider(AbstractLLMProvider):
         model_name: str,
         tools: List[Any],
         system_instruction: str | None = None,
+        *,
+        session_role: str = "worker",
+        allow_history_eviction: bool = True,
     ) -> Any:
-        anthropic_tools = [_convert_tool_to_anthropic_schema(t) for t in tools if callable(t)]
+        sorted_tools = sorted(
+            (t for t in tools if callable(t)),
+            key=lambda t: getattr(t, "__name__", ""),
+        )
+        anthropic_tools = [_convert_tool_to_anthropic_schema(t) for t in sorted_tools]
+        ttl, _ = _load_plane_t_cache_config()
+        cache_control: dict[str, Any] = (
+            {"type": "ephemeral", "ttl": ttl}
+            if session_role == "brain"
+            else {"type": "ephemeral"}
+        )
 
         system_blocks: list[dict[str, Any]] = []
         if system_instruction:
@@ -362,7 +436,7 @@ class AnthropicProvider(AbstractLLMProvider):
                     {
                         "type": "text",
                         "text": static_part,
-                        "cache_control": {"type": "ephemeral"},
+                        "cache_control": cache_control,
                     },
                     {
                         "type": "text",
@@ -374,7 +448,7 @@ class AnthropicProvider(AbstractLLMProvider):
                     {
                         "type": "text",
                         "text": system_instruction,
-                        "cache_control": {"type": "ephemeral"},
+                        "cache_control": cache_control,
                     }
                 ]
 
@@ -384,6 +458,8 @@ class AnthropicProvider(AbstractLLMProvider):
             "tools": anthropic_tools,
             "system": system_blocks,
             "max_tokens": self.max_tokens,
+            "session_role": session_role,
+            "allow_history_eviction": allow_history_eviction,
         }
 
     async def send_message(self, session: Any, payload: str | List[Any]) -> AnthropicResponse:
@@ -464,6 +540,8 @@ class AnthropicProvider(AbstractLLMProvider):
         """Prune history cutting strictly on role=='assistant' so [history[0]] + history[slice_index:]
         always preserves user -> assistant -> user alternation, thinking+signature blocks, and
         tool_use/tool_result pairing."""
+        if not session.get("allow_history_eviction", True):
+            return session, False
         history = session.get("_history", [])
         if len(history) <= max_turns:
             return session, False
@@ -508,13 +586,22 @@ class LocalProvider(AbstractLLMProvider):
         model_name: str,
         tools: List[Any],
         system_instruction: str | None = None,
+        *,
+        session_role: str = "worker",
+        allow_history_eviction: bool = True,
     ) -> Any:
-        openai_tools = [_convert_tool_to_openai_schema(t) for t in tools if callable(t)]
+        sorted_tools = sorted(
+            (t for t in tools if callable(t)),
+            key=lambda t: getattr(t, "__name__", ""),
+        )
+        openai_tools = [_convert_tool_to_openai_schema(t) for t in sorted_tools]
         return {
             "model": model_name,
             "_history": [],
             "tools": openai_tools,
             "system_instruction": system_instruction,
+            "session_role": session_role,
+            "allow_history_eviction": allow_history_eviction,
         }
 
     async def send_message(self, session: Any, payload: str | List[Any]) -> Any:
@@ -592,6 +679,8 @@ class LocalProvider(AbstractLLMProvider):
         return {"role": "tool", "name": tool_name, "content": f"Error: {error}", "tool_call_id": call_id}
 
     async def prune_history(self, session: Any, max_turns: int) -> tuple[Any, bool]:
+        if not session.get("allow_history_eviction", True):
+            return session, False
         history = session["_history"]
         if len(history) > max_turns:
             found_safe_boundary = False

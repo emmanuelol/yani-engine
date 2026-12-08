@@ -322,14 +322,23 @@ class TaskRegistryCache:
         self._cache: dict | None = None
         self._dirty: bool = False
         self._lock: asyncio.Lock | None = None
+        self._cache_path: str | None = None
 
     def _get_lock(self) -> asyncio.Lock:
         if self._lock is None:
             self._lock = asyncio.Lock()
         return self._lock
 
+    def _ensure_scope(self, state: TaskRegistryState) -> None:
+        target_key = os.path.abspath(state.md_path)
+        if self._cache_path != target_key:
+            self._cache = None
+            self._dirty = False
+            self._cache_path = target_key
+
     async def get_or_load(self, state: TaskRegistryState) -> dict:
         async with self._get_lock():
+            self._ensure_scope(state)
             if self._cache is None:
                 self._cache = state._load_tasks_unlocked()
             return self._cache
@@ -343,9 +352,10 @@ class TaskRegistryCache:
         state: TaskRegistryState | None = None,
     ) -> str:
         async with self._get_lock():
+            if state is None:
+                state = TaskRegistryState()
+            self._ensure_scope(state)
             if self._cache is None:
-                if state is None:
-                    state = TaskRegistryState()
                 self._cache = state._load_tasks_unlocked()
 
             if task_id not in self._cache:
@@ -377,6 +387,7 @@ class TaskRegistryCache:
     def invalidate(self) -> None:
         self._cache = None
         self._dirty = False
+        self._cache_path = None
 
 
 _REGISTRY_CACHE = TaskRegistryCache()

@@ -305,3 +305,289 @@ async def test_anthropic_max_tokens_configurable_and_gemini_aclose(monkeypatch):
         gp = GeminiProvider(api_key="gem-test")
         await gp.aclose()
         fake_genai_client.aio.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_prompt_builder_cache_safe_prefix_ordering_and_turn_hash_stability():
+    from yani_engine.core.prompt_builder import PromptBuilder
+
+    orch = LLMOrchestrator()
+
+    async def fake_read(path, **kwargs):
+        if "SYSTEM_INSTRUCTIONS.md" in path:
+            return "STATIC_CORE_RULES"
+        if "INSTRUCTIONS.md" in path:
+            return "STATIC_CMD_INSTRUCTIONS"
+        if "yani-safety.toml" in path:
+            return "schema_version = '2.0'"
+        if "knowledge/index.md" in path:
+            return "DYNAMIC_KNOWLEDGE"
+        return "STATIC_LIB_CONTENT"
+
+    orch.local_tools[0] = fake_read
+    pb = PromptBuilder(orch)
+
+    def tool_b():
+        """Tool B."""
+
+    def tool_a():
+        """Tool A."""
+
+    turn1 = pb.build_cache_safe_prefix(
+        tools=[tool_b, tool_a],
+        system_rules="STATIC_CORE_RULES",
+        policy_summary="POLICY_SUMMARY",
+        skill_rules="CAVEMAN_RULES",
+        repo_skeleton="REPO_SKELETON",
+        wave_task="TASK_1",
+        delta_hunks="HUNK_1",
+        volatile_timestamp="2026-12-08T10:00:00Z",
+    )
+    turn2 = pb.build_cache_safe_prefix(
+        tools=[tool_a, tool_b],
+        system_rules="STATIC_CORE_RULES",
+        policy_summary="POLICY_SUMMARY",
+        skill_rules="CAVEMAN_RULES",
+        repo_skeleton="REPO_SKELETON",
+        wave_task="TASK_1",
+        delta_hunks="HUNK_2_CHANGED",
+        volatile_timestamp="2026-12-08T10:05:00Z",
+    )
+
+    assert turn1["prefix_hash"] == turn2["prefix_hash"]
+    assert [t.__name__ for t in turn1["sorted_tools"]] == ["tool_a", "tool_b"]
+    text = turn1["full_prompt"]
+    assert (
+        text.index("tool_a")
+        < text.index("STATIC_CORE_RULES")
+        < text.index("POLICY_SUMMARY")
+        < text.index("CAVEMAN_RULES")
+        < text.index("REPO_SKELETON")
+        < text.index("TASK_1")
+        < text.index("HUNK_1")
+        < text.index("2026-12-08T10:00:00Z")
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_brain_vs_worker_ttl_and_mid_wave_eviction_guard():
+    with patch("anthropic.AsyncAnthropic"):
+        provider = AnthropicProvider(api_key="sk-ant-test")
+        brain_session = await provider.create_chat_session(
+            model_name="claude-sonnet-4-5",
+            tools=[],
+            system_instruction="STATIC_PREFIX" + DYNAMIC_MEMORY_MARKER + "MEM",
+            session_role="brain",
+        )
+        worker_session = await provider.create_chat_session(
+            model_name="claude-sonnet-4-5",
+            tools=[],
+            system_instruction="STATIC_PREFIX" + DYNAMIC_MEMORY_MARKER + "MEM",
+            session_role="worker",
+            allow_history_eviction=False,
+        )
+
+    assert brain_session["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert worker_session["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert worker_session["allow_history_eviction"] is False
+
+    # Populate 6 turns and verify worker forbids mid-wave history eviction
+    worker_session["_history"] = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
+        for i in range(6)
+    ]
+    _, pruned = await provider.prune_history(worker_session, max_turns=2)
+    assert pruned is False
+    assert len(worker_session["_history"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_gemini_explicit_cache_gated_behind_min_tokens():
+    from yani_engine.core.llm_provider import GeminiProvider
+
+    fake_client = MagicMock()
+    fake_client.aio.chats.create = AsyncMock(side_effect=lambda **kw: SimpleNamespace(**kw))
+
+    with patch("yani_engine.core.llm_provider.genai.Client", return_value=fake_client):
+        gp = GeminiProvider(api_key="gem-test")
+        small_sess = await gp.create_chat_session(
+            model_name="gemini-3.6-flash",
+            tools=[],
+            system_instruction="short prompt",
+            allow_history_eviction=False,
+        )
+        large_sess = await gp.create_chat_session(
+            model_name="gemini-3.6-flash",
+            tools=[],
+            system_instruction="A" * 20000,  # ~5000 tokens >= 4096
+        )
+
+    assert small_sess._yani_explicit_cache_eligible is False
+    assert large_sess._yani_explicit_cache_eligible is True
+    small_sess._history = [{"role": "user", "content": "a"}, {"role": "model", "content": "b"}, {"role": "user", "content": "c"}]
+    _, pruned = await gp.prune_history(small_sess, max_turns=1)
+    assert pruned is False
+
+
+def test_mcp_policy_guard_phase_restrictions_and_tool_array_freeze():
+    from yani_engine.core.mcp_policy import (
+        McpPolicyGuard,
+        McpServerPolicy,
+        RuntimeSchemaPinError,
+    )
+
+    guard = McpPolicyGuard(
+        policies={
+            "codegraph": McpServerPolicy(
+                server="codegraph",
+                allowed_tools=("codegraph_explore", "codegraph_impact"),
+            ),
+            "mcp_language_server": McpServerPolicy(
+                server="mcp_language_server",
+                allowed_tools=("definition", "references", "hover", "diagnostics"),
+                blocked_tools=("edit_file", "rename_symbol"),
+            ),
+        },
+        require_lockfile_pin=False,
+    )
+
+    # Read-only diagnostics_sweep phase forbids non-diagnostics / mutating operations
+    guard.authorize_call("mcp_language_server", "diagnostics", {"filePath": "a.py"}, phase="diagnostics_sweep")
+    with pytest.raises(PermissionError, match="phase"):
+        guard.authorize_call("codegraph", "codegraph_impact", {}, phase="diagnostics_sweep")
+
+    # Tool-array mutation guard
+    h = guard.freeze_tool_array("wave-1", [{"name": "b"}, {"name": "a"}])
+    assert guard.verify_tool_array_immutable("wave-1", [{"name": "a"}, {"name": "b"}]) == h
+    with pytest.raises(RuntimeSchemaPinError, match="Tool array"):
+        guard.verify_tool_array_immutable("wave-1", [{"name": "a"}, {"name": "c"}])
+
+
+@pytest.mark.asyncio
+async def test_brain_handlers_pass_session_role_brain(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    from yani_engine.commands.audit_handler import handle_audit
+    from yani_engine.commands.llm_handlers import handle_iterate, handle_start
+
+    def _make_orch():
+        orch = LLMOrchestrator()
+        orch.sandbox_mode = "native"
+        orch.model = "claude-sonnet-4-5"
+        orch.prompt_builder._get_system_instructions = AsyncMock(return_value="SYS")
+        orch.provider = MagicMock()
+        orch.provider.create_chat_session = AsyncMock(return_value={"s": 1})
+        orch.providers = {"cloud": orch.provider}
+        orch.agent_runner._run_with_tools = AsyncMock(return_value=SimpleNamespace(text="ok", usage_metadata=None))
+        return orch
+
+    o1 = _make_orch()
+    await handle_start(o1, ["build"])
+    assert o1.provider.create_chat_session.await_args.kwargs.get("session_role") == "brain"
+
+    o2 = _make_orch()
+    await handle_iterate(o2, ["Add comprehensive validation for user accounts"])
+    assert o2.provider.create_chat_session.await_args.kwargs.get("session_role") == "brain"
+
+    (tmp_path / "memory.md").write_text(
+        "# Memory\n\n## Task Registry\n"
+        "| Task ID | Title | Type | Status | Owner | Depends On | Assigned Session | Checkpoint |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| T-001 | Demo | change | awaiting-review | w1 | none | S-1 | none |\n\n"
+        "## Task Details\n### T-001: Demo\n- **Outputs**: none\n- **Success Criteria**: pass\n",
+        encoding="utf-8",
+    )
+    o3 = _make_orch()
+    monkeypatch.setattr(
+        "yani_engine.commands.audit_handler.run_pre_diff_plane_c_gate",
+        lambda *_a, **_kw: (False, '{"ok":true}'),
+    )
+    await handle_audit(o3, [])
+    assert o3.provider.create_chat_session.await_args.kwargs.get("session_role") == "brain"
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_sorts_tools_and_gates_explicit_cache_api():
+    from yani_engine.core.llm_provider import GeminiProvider
+
+    def tool_z():
+        """Z."""
+
+    def tool_a():
+        """A."""
+
+    captured_cfgs: list[dict] = []
+    fake_client = MagicMock()
+    fake_client.aio.caches.create = AsyncMock(return_value=SimpleNamespace(name="cachedContents/c-123"))
+
+    async def _fake_create(*, model, config, **_kw):
+        captured_cfgs.append(dict(config))
+        return SimpleNamespace(**config)
+
+    fake_client.aio.chats.create = AsyncMock(side_effect=_fake_create)
+
+    with patch("yani_engine.core.llm_provider.genai.Client", return_value=fake_client):
+        gp = GeminiProvider(api_key="gem-test")
+        small_sess = await gp.create_chat_session(
+            model_name="gemini-3.6-flash",
+            tools=[tool_z, tool_a],
+            system_instruction="short",
+        )
+        assert [t.__name__ for t in small_sess._yani_tools] == ["tool_a", "tool_z"]
+        assert [t.__name__ for t in captured_cfgs[0]["tools"]] == ["tool_a", "tool_z"]
+        fake_client.aio.caches.create.assert_not_awaited()
+        assert "cached_content" not in captured_cfgs[0]
+
+        large_sess = await gp.create_chat_session(
+            model_name="gemini-3.6-flash",
+            tools=[tool_z, tool_a],
+            system_instruction="A" * 20000,
+        )
+        fake_client.aio.caches.create.assert_awaited_once()
+        assert captured_cfgs[1].get("cached_content") == "cachedContents/c-123"
+        assert large_sess._yani_explicit_cache_eligible is True
+
+
+@pytest.mark.asyncio
+async def test_task_executor_passes_worker_role_and_no_eviction(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    from yani_engine.core.llm_provider import AnthropicProvider
+    from yani_engine.core.task_executor import TaskExecutor
+
+    orch = LLMOrchestrator()
+    orch.sandbox_mode = "native"
+    orch.model = "claude-sonnet-4-5"
+    orch.active_wave_id = "wave-7"
+    orch.prompt_builder._get_system_instructions = AsyncMock(return_value="SYS")
+
+    with patch("anthropic.AsyncAnthropic"):
+        real_provider = AnthropicProvider(api_key="sk-ant-test")
+    spy_create = AsyncMock(wraps=real_provider.create_chat_session)
+    real_provider.create_chat_session = spy_create
+    orch.provider = real_provider
+    orch.providers = {"cloud": real_provider}
+    orch.agent_runner._run_with_tools = AsyncMock(return_value=SimpleNamespace(text="ok", usage_metadata=None))
+
+    await TaskExecutor(orch).execute_task("T-001", "Worker test")
+    kw = spy_create.await_args.kwargs
+    assert kw["session_role"] == "worker"
+    assert kw["allow_history_eviction"] is False
+    sess = await spy_create.return_value if hasattr(spy_create.return_value, "__await__") else None
+    del sess
+    # Check session created by spy_create
+    created_sess = orch.agent_runner._run_with_tools.await_args.args[0]
+    assert created_sess["allow_history_eviction"] is False
+    assert created_sess["_yani_wave_id"] == "wave-7"
+
+
+@pytest.mark.asyncio
+async def test_build_fresh_wave_context_avoids_schema_double_count(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    orch = LLMOrchestrator()
+    orch.prompt_builder._get_system_instructions = AsyncMock(return_value="SYS_ONLY")
+    ctx = await orch.build_fresh_wave_context(
+        wave_index=1,
+        tasks=[{"id": "T-1", "title": "Demo"}],
+        radius_skeleton="SKEL",
+    )
+    assert "# TOOL SCHEMAS (SORTED)" not in ctx["prompt"]
+    assert "SYS_ONLY" in ctx["prompt"]

@@ -327,6 +327,125 @@ async def _collect_git_edited_files() -> set[str]:
         return set()
 
 
+_PYTEST_PASS_RE = re.compile(r"(\d+\s+passed(?:\s+in\s+[\d.]+s)?)")
+_PYTEST_FAILED_LINE_RE = re.compile(r"^FAILED\s+(\S+)")
+
+
+def select_affected_tests(
+    *,
+    repo_root: Path | None = None,
+    edited_files: list[str] | None = None,
+) -> list[str]:
+    """Select affected test files via git diff HEAD | codegraph affected, with module fallback."""
+    root = repo_root or Path.cwd()
+    if edited_files is None:
+        try:
+            diff_res = subprocess.run(
+                ["git", "diff", "--name-only", "HEAD"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            diff_stdout = diff_res.stdout if diff_res.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            diff_stdout = ""
+        changed = [line.strip() for line in diff_stdout.splitlines() if line.strip()]
+    else:
+        changed = [f.strip() for f in edited_files if f.strip()]
+        diff_stdout = "\n".join(changed) + ("\n" if changed else "")
+
+    if diff_stdout.strip():
+        try:
+            cg_res = subprocess.run(
+                ["codegraph", "affected", "--stdin", "--quiet"],
+                cwd=root,
+                input=diff_stdout,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if cg_res.returncode == 0:
+                affected = [
+                    line.strip()
+                    for line in cg_res.stdout.splitlines()
+                    if line.strip() and ("test_" in line or line.strip().startswith("tests/"))
+                ]
+                if affected:
+                    return sorted(set(affected))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    tests_dir = root / "tests"
+    fallback: set[str] = set()
+    if tests_dir.is_dir():
+        all_tests = list(tests_dir.glob("test_*.py"))
+        for rel in changed:
+            if rel.startswith("tests/") and (root / rel).is_file():
+                fallback.add(rel)
+                continue
+            stem = Path(rel).stem
+            if not stem:
+                continue
+            for tf in all_tests:
+                if stem in tf.stem:
+                    fallback.add(tf.relative_to(root).as_posix())
+    return sorted(fallback)
+
+
+def compress_test_output(
+    stdout: str,
+    *,
+    exit_code: int = 0,
+    evidence_dir: Path | None = None,
+    max_pass_chars: int = 120,
+    max_fail_chars: int = 1200,
+) -> dict[str, Any]:
+    """Compress pytest/ruff stdout to PASS summary or failing test names + minimal tracebacks."""
+    target_dir = evidence_dir or (Path.cwd() / ".yani" / "evidence")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(stdout.encode("utf-8", errors="replace")).hexdigest()[:12]
+    artifact_path = target_dir / f"test_output_{digest}.log"
+    artifact_path.write_text(stdout, encoding="utf-8", errors="replace")
+
+    lines = [ln.rstrip() for ln in stdout.splitlines() if ln.strip()]
+    is_fail = exit_code != 0 or any(
+        ln.startswith("FAILED ") or "AssertionError" in ln or "Error:" in ln for ln in lines
+    )
+
+    if not is_fail:
+        m = None
+        for ln in reversed(lines):
+            m = _PYTEST_PASS_RE.search(ln)
+            if m:
+                break
+        core = f"PASS: {m.group(1)}" if m else "PASS: 0 failed"
+        summary = core[:max_pass_chars]
+    else:
+        failed_names: list[str] = []
+        trace_lines: list[str] = []
+        for ln in lines:
+            fm = _PYTEST_FAILED_LINE_RE.match(ln)
+            if fm:
+                failed_names.append(fm.group(1))
+            elif ln.lstrip().startswith((">", "E ", "E\t")) or "Error" in ln or (":" in ln and ".py:" in ln):
+                trace_lines.append(ln.strip())
+        parts: list[str] = []
+        if failed_names:
+            parts.append("FAILED: " + ", ".join(failed_names[:10]))
+        if trace_lines:
+            parts.append("\n".join(trace_lines[:15]))
+        if not parts:
+            parts.append("\n".join(lines[-10:]))
+        summary = "\n".join(parts)[:max_fail_chars]
+
+    return {
+        "ok": not is_fail,
+        "summary": summary,
+        "artifact_ref": str(artifact_path),
+    }
+
+
 class TaskExecutor:
     """Stateless single-task execution context.
 
@@ -480,11 +599,34 @@ class TaskExecutor:
             print(f"[Fast Tier] Task {task_id} ({effort} effort) -> Routing to {target_model}")
 
         system_instructions = await o.prompt_builder._get_system_instructions(command="execute", task_id=task_id)
-        chat_session = await active_provider.create_chat_session(
-            model_name=target_model,
-            tools=o._get_tools_for_command("execute"),
-            system_instruction=system_instructions,
-        )
+        import inspect
+
+        create_kwargs: dict[str, Any] = {
+            "model_name": target_model,
+            "tools": o._get_tools_for_command("execute"),
+            "system_instruction": system_instructions,
+        }
+        try:
+            sig = inspect.signature(active_provider.create_chat_session)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_varkw or "session_role" in sig.parameters:
+                create_kwargs["session_role"] = "worker"
+            if has_varkw or "allow_history_eviction" in sig.parameters:
+                create_kwargs["allow_history_eviction"] = False
+        except (TypeError, ValueError):
+            pass
+
+        chat_session = await active_provider.create_chat_session(**create_kwargs)
+        wave_id = getattr(o, "active_wave_id", None) or f"wave-{task_id}"
+        if isinstance(chat_session, dict):
+            chat_session["_yani_wave_id"] = wave_id
+        else:
+            try:
+                setattr(chat_session, "_yani_wave_id", wave_id)
+            except AttributeError:
+                pass
 
         # ------------------------------------------------------------------
         # 6. Assemble prompt payload with CodeGraph/checkpoint protocols
@@ -566,13 +708,19 @@ Mandatory rules:
                         if "- test_command:" in line:
                             test_cmd = line.split(":", 1)[1].strip()
 
+                if test_cmd.strip() == "pytest tests/ -v":
+                    affected = select_affected_tests()
+                    if affected:
+                        test_cmd = "pytest " + " ".join(affected) + " -q"
+
                 print(
                     f"[Deterministic Validator] Task {task_id} is a validation task. "
                     "Running test suite natively (0 tokens)..."
                 )
                 print(f"Command: {test_cmd}")
                 res = await execute_bash(test_cmd, sandbox_mode=o.sandbox_mode, task_id=task_id)
-                print(res)
+                compressed = compress_test_output(res, exit_code=1 if ("FAILED" in res or "error" in res.lower()) else 0)
+                print(compressed["summary"])
 
                 if (
                     "No such file or directory" not in res

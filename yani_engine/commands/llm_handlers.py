@@ -158,6 +158,7 @@ async def handle_start(orchestrator: "LLMOrchestrator", args: list) -> None:
         model_name=orchestrator.model,
         tools=orchestrator._get_tools_for_command("start"),
         system_instruction=sys_inst,
+        session_role="brain",
     )
 
     payload = (
@@ -214,6 +215,7 @@ async def handle_iterate(orchestrator: "LLMOrchestrator", args: list) -> None:
         model_name=getattr(orchestrator, "model", None) or config.model or config.model_heavy,
         tools=orchestrator._get_tools_for_command("iterate"),
         system_instruction=sys_inst,
+        session_role="brain",
     )
 
     enrich_context = ""

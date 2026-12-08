@@ -13,6 +13,7 @@ structlog>=24.1.0
 opentelemetry-api>=1.20.0
 opentelemetry-sdk>=1.20.0
 opentelemetry-exporter-otlp-proto-http>=1.20.0
+ast-grep-py==0.51.3
 
 # Test & Validation Extras (synced with pyproject.toml [project.optional-dependencies].test)
 pytest>=8.0.0

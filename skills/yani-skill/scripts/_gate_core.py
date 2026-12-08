@@ -438,6 +438,51 @@ def run_trivy(
     )
 
 
+def run_ast_grep_policy(
+    repo_root: Path,
+    *,
+    files: list[str] | None = None,
+    evidence_dir: Path | None = None,
+) -> GateResult:
+    """Run optional ast-grep (`sg`) policy-rule check when `sg` is available on PATH."""
+    def _build(_cfg: dict[str, Any], _excl: list[str]) -> list[str]:
+        cmd = ["sg", "scan", "--json"]
+        if files:
+            cmd.extend(files)
+        else:
+            cmd.append(".")
+        return cmd
+
+    def _parse(rc: int, stdout: str, stderr: str, excl: list[str]) -> tuple[str, list[dict[str, Any]], str]:
+        if rc not in (0, 1):
+            return "failed", [], stderr.strip() or f"sg exit {rc}"
+        raw_text = stdout.strip()
+        if not raw_text:
+            return "passed", [], ""
+        data = json.loads(raw_text)
+        items = data if isinstance(data, list) else data.get("matches", [])
+        findings: list[dict[str, Any]] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("file", ""))
+            if _is_excluded_path(path, excl):
+                continue
+            findings.append({"path": path, "rule_id": item.get("ruleId", "sg")})
+        if findings:
+            return "failed", findings, f"{len(findings)} ast-grep policy finding(s)"
+        return "passed", [], ""
+
+    return _run_gate(
+        "ast_grep_policy",
+        repo_root=repo_root,
+        bin_name="sg",
+        cmd_builder=_build,
+        parser=_parse,
+        evidence_dir=evidence_dir,
+    )
+
+
 def format_bounded_digest(
     results: list[GateResult],
     *,

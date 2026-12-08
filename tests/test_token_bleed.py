@@ -50,3 +50,30 @@ async def test_pydantic_validation_error_truncation():
     assert len(res_status) <= 1600
 
 
+def test_plane_t_prefix_8k_context_and_output_compression_no_bleed(tmp_path):
+    from scripts.context_assembler import assemble_radius_context
+    from yani_engine.core.orchestrator import LLMOrchestrator
+    from yani_engine.core.task_executor import compress_test_output
+
+    orch = LLMOrchestrator()
+    t1 = orch.prompt_builder.build_cache_safe_prefix(
+        tools=[], system_rules="SYS", wave_task="T1", delta_hunks="D1"
+    )
+    t2 = orch.prompt_builder.build_cache_safe_prefix(
+        tools=[], system_rules="SYS", wave_task="T1", delta_hunks="D2"
+    )
+    assert t1["prefix_hash"] == t2["prefix_hash"]
+
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    ctx = assemble_radius_context(target_files=["m.py"], repo_root=tmp_path)
+    assert ctx["estimated_tokens"] <= 8000
+
+    comp = compress_test_output(
+        "10 passed in 0.42s\n",
+        exit_code=0,
+        evidence_dir=tmp_path / ".yani" / "evidence",
+    )
+    assert len(comp["summary"]) <= 120
+    assert comp["summary"] == "PASS: 10 passed in 0.42s"
+
+

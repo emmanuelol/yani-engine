@@ -84,6 +84,16 @@ async def archive_stale_journal_sessions(
     await asyncio.to_thread(_rotate_sync)
 
 
+async def compact_wave_boundary(wave_index: int, root: str = ".") -> dict[str, object]:
+    """Run compaction strictly at wave boundaries."""
+    await archive_stale_journal_sessions(root=root)
+    return {
+        "wave_index": wave_index,
+        "boundary": "wave_end",
+        "compacted": True,
+    }
+
+
 async def archive_stale_sessions() -> None:
     """
     Scans the Session Log in memory.md, identifies terminal sessions

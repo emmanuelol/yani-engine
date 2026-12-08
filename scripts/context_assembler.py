@@ -1,11 +1,234 @@
-import os
-import json
 import argparse
+import ast
+import json
+import os
+import tomllib
 from pathlib import Path
+from typing import Any
 
 # --- Cálculo dinámico de la raíz del proyecto ---
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # -------------------------------------------------------
+
+
+def _load_worker_code_context_max_tokens(repo_root: Path) -> int:
+    for candidate in (repo_root / "policies" / "yani-safety.toml", REPO_ROOT / "policies" / "yani-safety.toml"):
+        if candidate.is_file():
+            try:
+                data = tomllib.loads(candidate.read_text(encoding="utf-8"))
+                val = data.get("plane_t", {}).get("worker_code_context_max_tokens")
+                if isinstance(val, int) and val > 0:
+                    return val
+            except (OSError, tomllib.TOMLDecodeError):
+                pass
+    return 8000
+
+
+def _norm_rel(path_str: str) -> str:
+    return path_str.replace("\\", "/").removeprefix("./")
+
+
+def _extract_signatures_and_docstrings(file_path: Path) -> list[str]:
+    """Extract top-level/class signatures and docstrings without function bodies."""
+    try:
+        src = file_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(file_path))
+    except (OSError, SyntaxError):
+        return []
+
+    lines = src.splitlines()
+    out: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            sig_line = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else f"def {node.name}(...):"
+            doc = ast.get_docstring(node)
+            entry = sig_line if not doc else f'{sig_line}\n    """{doc}"""'
+            out.append(entry)
+        elif isinstance(node, ast.ClassDef):
+            sig_line = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else f"class {node.name}:"
+            doc = ast.get_docstring(node)
+            entry = sig_line if not doc else f'{sig_line}\n    """{doc}"""'
+            out.append(entry)
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    c_sig = lines[child.lineno - 1] if 0 < child.lineno <= len(lines) else f"    def {child.name}(...):"
+                    c_doc = ast.get_docstring(child)
+                    out.append(c_sig if not c_doc else f'{c_sig}\n        """{c_doc}"""')
+    return out
+
+
+def _extract_symbol_names(file_path: Path, rel_path: str) -> list[str]:
+    """Extract canonical repo_relpath::qualified_name identifiers only."""
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    except (OSError, SyntaxError):
+        return [f"{rel_path}::<module>"]
+
+    names: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.append(f"{rel_path}::{node.name}")
+        elif isinstance(node, ast.ClassDef):
+            names.append(f"{rel_path}::{node.name}")
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    names.append(f"{rel_path}::{node.name}.{child.name}")
+    return names or [f"{rel_path}::<module>"]
+
+
+def _graph_neighbors(graph: dict[str, Any], seed_files: set[str], root: Path) -> set[str]:
+    """Return 1-hop Python callers and callees for seed_files within graph."""
+    neighbors: set[str] = set()
+    for target in seed_files:
+        node_data = graph.get(target, {})
+        if node_data.get("type", "python") != "python":
+            continue
+        for imp in node_data.get("imports", []):
+            resolved = resolve_import_to_filepath(imp, root_path=root)
+            if resolved:
+                try:
+                    rel = _norm_rel(str(Path(resolved).relative_to(root)))
+                except ValueError:
+                    continue
+                if rel in graph and rel not in seed_files:
+                    neighbors.add(rel)
+        target_mod = target.replace("/", ".").removesuffix(".py")
+        for filepath, data in graph.items():
+            if filepath in seed_files or data.get("type", "python") != "python":
+                continue
+            if any(target_mod == imp or imp.startswith(f"{target_mod}.") for imp in data.get("imports", [])):
+                neighbors.add(filepath)
+    return neighbors
+
+
+def assemble_radius_context(
+    *,
+    target_files: list[str],
+    consensus: Any = None,
+    graph_data: dict[str, Any] | None = None,
+    repo_root: Path | None = None,
+    max_tokens: int | None = None,
+    post_edit: bool = False,
+    delta_hunks: str = "",
+    diagnostics_digest: str = "",
+) -> dict[str, Any]:
+    """Assemble radius-scoped 3-tier worker context bounded by worker_code_context_max_tokens."""
+    root = (repo_root or REPO_ROOT).resolve()
+    token_cap = max_tokens if max_tokens is not None else _load_worker_code_context_max_tokens(root)
+    char_cap = max(token_cap * 4, 0)
+
+    if post_edit:
+        parts: list[str] = []
+        if delta_hunks:
+            parts.append(f"## DELTA HUNKS\n{delta_hunks}")
+        if diagnostics_digest:
+            parts.append(f"## DIAGNOSTICS DIGEST\n{diagnostics_digest}")
+        text = "\n\n".join(parts)[:char_cap]
+        return {
+            "mode": "post_edit_delta",
+            "text": text,
+            "estimated_tokens": len(text) // 4,
+            "tier0_files": [],
+            "tier1_files": [],
+            "tier2_files": [],
+        }
+
+    graph = (graph_data or {}).get("files", graph_data or {})
+    tier0_set = {_norm_rel(f) for f in target_files if f}
+    tier1_set: set[str] = set()
+    if consensus is not None:
+        for dep in getattr(consensus, "dependent_files", ()) or ():
+            norm = _norm_rel(dep)
+            if norm not in tier0_set:
+                tier1_set.add(norm)
+        for sym in getattr(consensus, "union_symbols", ()) or ():
+            norm = _norm_rel(getattr(sym, "path", ""))
+            if norm and norm not in tier0_set:
+                tier1_set.add(norm)
+
+    if graph:
+        tier1_set |= _graph_neighbors(graph, tier0_set, root)
+        tier2_set = _graph_neighbors(graph, tier1_set, root) - tier0_set - tier1_set
+    else:
+        tier2_set = set()
+
+    sections: list[str] = []
+    remaining = char_cap
+
+    # Tier 0: Full bodies of edited targets
+    tier0_lines = ["## TIER 0 (Edited Targets - Full Body)"]
+    for rel in sorted(tier0_set):
+        fpath = root / rel
+        if fpath.is_file():
+            body = fpath.read_text(encoding="utf-8")
+            tier0_lines.append(f"### {rel}\n```python\n{body}\n```")
+    t0_block = "\n".join(tier0_lines)[:remaining]
+    sections.append(t0_block)
+    remaining = max(remaining - len(t0_block) - 2, 0)
+
+    # Tier 1: 1-hop signatures + docstrings only (reserve space for Tier 2 if present)
+    if remaining > 0 and tier1_set:
+        tier2_reserve = min(len(tier2_set) * 120, remaining // 10) if tier2_set else 0
+        tier1_budget = max(remaining - tier2_reserve, 0)
+        t1_lines = ["## TIER 1 (1-Hop Dependents - Signatures & Docstrings)"]
+        used = len(t1_lines[0])
+        ordered_t1 = sorted(
+            tier1_set,
+            key=lambda r: ((root / r).stat().st_size if (root / r).is_file() else 0, r),
+        )
+        for rel in ordered_t1:
+            fpath = root / rel
+            if not fpath.is_file():
+                continue
+            sigs = _extract_signatures_and_docstrings(fpath)
+            if not sigs:
+                continue
+            hdr = f"### {rel}"
+            if used + len(hdr) + 1 > tier1_budget:
+                continue
+            added_any = False
+            file_lines: list[str] = [hdr]
+            file_used = len(hdr) + 1
+            for sig in sigs:
+                if used + file_used + len(sig) + 1 > tier1_budget:
+                    break
+                file_lines.append(sig)
+                file_used += len(sig) + 1
+                added_any = True
+            if added_any:
+                t1_lines.extend(file_lines)
+                used += file_used
+        if len(t1_lines) > 1:
+            t1_block = "\n".join(t1_lines)
+            sections.append(t1_block)
+            remaining = max(remaining - len(t1_block) - 2, 0)
+
+    # Tier 2: 2-hop symbol names + repo-relative paths only
+    if remaining > 0 and tier2_set:
+        t2_lines = ["## TIER 2 (2-Hop - Symbol Names & Paths)"]
+        used = len(t2_lines[0])
+        for rel in sorted(tier2_set):
+            fpath = root / rel
+            if not fpath.is_file():
+                continue
+            for sym_id in _extract_symbol_names(fpath, rel):
+                line = f"- {sym_id}"
+                if used + len(line) + 1 > remaining:
+                    break
+                t2_lines.append(line)
+                used += len(line) + 1
+        if len(t2_lines) > 1:
+            sections.append("\n".join(t2_lines))
+
+    text = "\n\n".join(sections)[:char_cap]
+    return {
+        "mode": "radius_tiered",
+        "text": text,
+        "estimated_tokens": len(text) // 4,
+        "tier0_files": sorted(tier0_set),
+        "tier1_files": sorted(tier1_set),
+        "tier2_files": sorted(tier2_set),
+    }
 
 def load_graph_data(graph_path=None):
     """Carga el JSON completo (metadata + files)."""

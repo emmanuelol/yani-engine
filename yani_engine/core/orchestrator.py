@@ -41,6 +41,31 @@ from yani_engine.core.types import (
 )
 
 
+class WaveInputCeilingError(BudgetExhaustedException):
+    """Raised when projected wave input exceeds task_input_ceiling_tokens (fail-closed)."""
+    pass
+
+
+def _load_task_input_ceiling_tokens() -> int:
+    import logging
+    import tomllib
+    from pathlib import Path
+
+    for candidate in (
+        Path.cwd() / "policies" / "yani-safety.toml",
+        Path(__file__).resolve().parent.parent.parent / "policies" / "yani-safety.toml",
+    ):
+        if candidate.is_file():
+            try:
+                data = tomllib.loads(candidate.read_text(encoding="utf-8"))
+                val = data.get("plane_t", {}).get("task_input_ceiling_tokens")
+                if isinstance(val, int) and val > 0:
+                    return val
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                logging.getLogger(__name__).warning("Failed to parse %s: %s", candidate, exc)
+    return 48000
+
+
 class PlanValidator:
     pass
 
@@ -151,6 +176,58 @@ class LLMOrchestrator:
             filtered = [t for t in filtered if not getattr(t, "__name__", "").startswith("codegraph_")]
             
         return filtered
+
+    def enforce_wave_input_ceiling(
+        self,
+        projected_tokens: int,
+        *,
+        ceiling_tokens: int | None = None,
+    ) -> None:
+        """Fail closed if projected wave input exceeds task_input_ceiling_tokens."""
+        limit = ceiling_tokens if ceiling_tokens is not None else _load_task_input_ceiling_tokens()
+        if projected_tokens > limit:
+            raise WaveInputCeilingError(
+                f"Projected wave input ({projected_tokens} tokens) exceeds ceiling ({limit}); "
+                "split wave instead of retrying with larger prompt"
+            )
+
+    async def build_fresh_wave_context(
+        self,
+        *,
+        wave_index: int,
+        tasks: list[dict],
+        radius_skeleton: str = "",
+        wave_delta: str = "",
+        ceiling_tokens: int | None = None,
+    ) -> dict:
+        """Boot O(1) fresh wave worker context with empty transcript and ceiling enforcement."""
+        static_sys = await self.prompt_builder._get_system_instructions(command="execute")
+        task_summary = ", ".join(f"{t.get('id')}:{t.get('title', '')}" for t in tasks)
+        assembled = self.prompt_builder.build_cache_safe_prefix(
+            tools=[],
+            system_rules=static_sys,
+            repo_skeleton=radius_skeleton,
+            wave_task=f"Wave {wave_index}: {task_summary}",
+            delta_hunks=wave_delta,
+        )
+        prompt_text = assembled["full_prompt"]
+        if prompt_text.startswith("# TOOL SCHEMAS (SORTED)\n[]\n\n"):
+            prompt_text = prompt_text[len("# TOOL SCHEMAS (SORTED)\n[]\n\n"):]
+        projected_tokens = len(prompt_text) // 4
+        self.enforce_wave_input_ceiling(projected_tokens, ceiling_tokens=ceiling_tokens)
+        return {
+            "wave_index": wave_index,
+            "worker_history": [],
+            "prefix_hash": assembled["prefix_hash"],
+            "prompt": prompt_text,
+            "projected_tokens": projected_tokens,
+        }
+
+    async def compact_at_wave_boundary(self, *, wave_index: int) -> dict:
+        """Invoke archiver compaction strictly at wave boundaries."""
+        from yani_engine.core.archiver import compact_wave_boundary
+
+        return await compact_wave_boundary(wave_index)
 
     async def _graceful_shutdown(self, task_id: str = None, reason: str = "budget"):
         if not hasattr(self, "_shutdown_lock"):

@@ -37,6 +37,7 @@ from yani_engine.core.telemetry import (
     get_logger,
     record_llm_latency,
     record_token_metric,
+    record_wave_token_metrics,
     trace_span,
 )
 
@@ -189,10 +190,18 @@ class AgentRunner:
                         raise
             raise RuntimeError("Max retries exceeded for API rate limit")
 
-    def _record_tokens(self, response, fallback_payload):
+    def _record_tokens(
+        self,
+        response,
+        fallback_payload,
+        *,
+        wave_id: str | None = None,
+        schema_tokens: int = 0,
+    ):
         o = self._o
         model_name = getattr(o, "model", "unknown")
         usage = getattr(response, "usage", None)
+        w_key = wave_id or "session"
         if usage is not None and (
             hasattr(usage, "input_tokens") or hasattr(usage, "output_tokens")
         ):
@@ -204,18 +213,43 @@ class AgentRunner:
             total_tokens = prompt_tokens + out_tok
             o.budget_manager.add_tokens(total_tokens if isinstance(total_tokens, int) else 0)
             record_token_metric(model_name, prompt_tokens, out_tok, total_tokens)
+            record_wave_token_metrics(
+                w_key,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_create,
+                schema_tokens=schema_tokens,
+            )
         elif hasattr(response, "usage_metadata") and response.usage_metadata:
             prompt_tokens = getattr(response.usage_metadata, "prompt_token_count", 0) or 0
             cand_tokens = getattr(response.usage_metadata, "candidates_token_count", 0) or 0
             token_count = getattr(response.usage_metadata, "total_token_count", 0) or 0
+            cached_tok = getattr(response.usage_metadata, "cached_content_token_count", 0) or 0
             o.budget_manager.add_tokens(token_count if isinstance(token_count, int) else 0)
             record_token_metric(model_name, prompt_tokens, cand_tokens, token_count)
+            record_wave_token_metrics(
+                w_key,
+                input_tokens=max(prompt_tokens - cached_tok, 0),
+                output_tokens=cand_tokens,
+                cache_read_tokens=cached_tok,
+                cache_write_tokens=0,
+                schema_tokens=schema_tokens,
+            )
         else:
             heuristic_tokens = (len(str(fallback_payload)) // 4) + (
                 len(str(getattr(response, "text", ""))) // 4
             )
             o.budget_manager.add_tokens(heuristic_tokens)
             record_token_metric(model_name, total_tokens=heuristic_tokens)
+            record_wave_token_metrics(
+                w_key,
+                input_tokens=heuristic_tokens,
+                output_tokens=0,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                schema_tokens=schema_tokens,
+            )
 
     async def _run_with_tools(
         self,
@@ -233,6 +267,19 @@ class AgentRunner:
         print("\n📡 [NETWORK] Dispatching payload to LLM... (Awaiting response)")
         t0 = time.time()
 
+        raw_wave_id = (
+            chat_session.get("_yani_wave_id")
+            if isinstance(chat_session, dict)
+            else getattr(chat_session, "_yani_wave_id", None)
+        ) or getattr(o, "active_wave_id", None)
+        wave_id = raw_wave_id if isinstance(raw_wave_id, str) and raw_wave_id.strip() else None
+        active_tools = (
+            chat_session.get("tools", [])
+            if isinstance(chat_session, dict)
+            else getattr(chat_session, "_yani_tools", [])
+        ) or getattr(o, "gemini_tools", [])
+        schema_tokens = len(str(active_tools)) // 4
+
         response = await self._send_message_with_backoff(
             chat_session,
             initial_payload,
@@ -240,7 +287,12 @@ class AgentRunner:
             task_id=task_id,
             session_id=session_id,
         )
-        self._record_tokens(response, initial_payload)
+        self._record_tokens(
+            response,
+            initial_payload,
+            wave_id=wave_id,
+            schema_tokens=schema_tokens,
+        )
         self._record_llm_turn(response, active_provider, task_id, session_id=session_id)
 
         print(f"⏱️ [NETWORK] LLM responded in {time.time() - t0:.1f}s")
@@ -421,7 +473,12 @@ class AgentRunner:
                         "[bold yellow]Context optimization: Skipped pruning (no safe boundary found or under max)..."
                     )
 
-            self._record_tokens(response, parts)
+            self._record_tokens(
+                response,
+                parts,
+                wave_id=wave_id,
+                schema_tokens=schema_tokens,
+            )
             self._record_llm_turn(response, active_provider, task_id, session_id=session_id)
             try:
                 o.budget_manager.check_and_harvest()

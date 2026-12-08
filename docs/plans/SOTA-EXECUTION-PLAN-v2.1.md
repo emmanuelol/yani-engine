@@ -11,10 +11,10 @@
 | **Phase 0** | Four-Plane ADR, Unified Policy Contract & Runtime MCP Guard | T1–T9 | Done | `9 / 9` |
 | **Phase 1** | Container Toolchain & Plane-C Dual-Mode Deterministic Gates | T10–T17 | Done | `8 / 8` |
 | **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Done | `4 / 4` |
-| **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Not Started | `0 / 6` |
+| **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Done | `6 / 6` |
 | **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Not Started | `0 / 4` |
 | **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Not Started | `0 / 4` |
-| **Total** | | **T1–T35** | **60%** | **`21 / 35`** |
+| **Total** | | **T1–T35** | **77%** | **`27 / 35`** |
 
 ### Quick Checklist
 
@@ -43,12 +43,12 @@
   - [x] Task 20: Add Warmup Span in `start` & Worktree Env Injection in `sandbox.py`
   - [x] Task 21: Implement Scoped Post-Edit Diagnostics Sweep & Unit Tests
 - **Phase 3:**
-  - [ ] Task 22: Enforce Cache-Safe Static Prefix & Provider Caching Metadata
-  - [ ] Task 23: Upgrade `context_assembler.py` to Radius-Scoped Progressive Disclosure
-  - [ ] Task 24: Implement $O(1)$ Fresh Wave Workers & Fail-Closed Ceiling Split
-  - [ ] Task 25: Add Targeted Test Selection & Failure-Only Output Compression
-  - [ ] Task 26: Emit Token/Cache Telemetry & Surface Per-Wave Metrics in Report
-  - [ ] Task 27: Add `mechanical_rewrite` Wave Type via `ast-grep-py`
+  - [x] Task 22: Enforce Cache-Safe Static Prefix & Provider Caching Metadata
+  - [x] Task 23: Upgrade `context_assembler.py` to Radius-Scoped Progressive Disclosure
+  - [x] Task 24: Implement $O(1)$ Fresh Wave Workers & Fail-Closed Ceiling Split
+  - [x] Task 25: Add Targeted Test Selection & Failure-Only Output Compression
+  - [x] Task 26: Emit Token/Cache Telemetry & Surface Per-Wave Metrics in Report
+  - [x] Task 27: Add `mechanical_rewrite` Wave Type via `ast-grep-py`
 - **Phase 4:**
   - [ ] Task 28: Pin All Host Configs & Author Composable `profiles/*.mcp.json` (`C2`)
   - [ ] Task 29: Implement `verify_mcp_hashes.py` & Regenerate Lockfile
@@ -336,7 +336,7 @@ Phase 3 operationalizes **Plane T** across `core/prompt_builder.py`, `core/llm_p
 
 ### (C) Execution Action Plan
 
-### - [ ] Task 22: Enforce Cache-Safe Static Prefix & Provider Caching Metadata
+### - [x] Task 22: Enforce Cache-Safe Static Prefix & Provider Caching Metadata
 
 * **Target File:** `yani_engine/core/prompt_builder.py`, `yani_engine/core/llm_provider.py`, `tests/test_anthropic_provider.py`, `tests/test_token_bleed.py`
 * **Location:** Prompt assembly in `prompt_builder.py`; payload construction in `llm_provider.py`; prefix/TTL assertions in existing test files
@@ -344,7 +344,7 @@ Phase 3 operationalizes **Plane T** across `core/prompt_builder.py`, `core/llm_p
 * **Definition of Done (DoD):** Consecutive in-wave turns produce byte-identical tool+system prefix hashes, Brain requests carry `1h` TTL, and worker requests stay default.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_anthropic_provider.py tests/test_token_bleed.py -v`
 
-### - [ ] Task 23: Upgrade `context_assembler.py` to Radius-Scoped Progressive Disclosure
+### - [x] Task 23: Upgrade `context_assembler.py` to Radius-Scoped Progressive Disclosure
 
 * **Target File:** `scripts/context_assembler.py`, `tests/test_mapping.py`, `tests/test_token_bleed.py`
 * **Location:** Assembly pipeline in `scripts/context_assembler.py`; budget assertions in existing tests
@@ -352,7 +352,7 @@ Phase 3 operationalizes **Plane T** across `core/prompt_builder.py`, `core/llm_p
 * **Definition of Done (DoD):** Assembled worker context stays ≤8,000 tokens on large-repo fixtures, omits out-of-radius bodies, and post-edit re-reads contain zero whole-file dumps.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_mapping.py tests/test_token_bleed.py -v`
 
-### - [ ] Task 24: Implement $O(1)$ Fresh Wave Workers & Fail-Closed Ceiling Split
+### - [x] Task 24: Implement $O(1)$ Fresh Wave Workers & Fail-Closed Ceiling Split
 
 * **Target File:** `yani_engine/core/orchestrator.py`, `tests/test_waves.py`
 * **Location:** Wave execution loop in `orchestrator.py`; append worker-reset and ceiling-split tests to existing `tests/test_waves.py`
@@ -360,7 +360,7 @@ Phase 3 operationalizes **Plane T** across `core/prompt_builder.py`, `core/llm_p
 * **Definition of Done (DoD):** Worker transcript length resets cleanly per wave and over-ceiling tasks produce a decomposed wave plan rather than a larger retry.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_waves.py -v`
 
-### - [ ] Task 25: Add Targeted Test Selection & Failure-Only Output Compression
+### - [x] Task 25: Add Targeted Test Selection & Failure-Only Output Compression
 
 * **Target File:** `yani_engine/core/task_executor.py`, `tests/test_execute_bash_cleanup.py`, `tests/test_token_bleed.py`
 * **Location:** Sandbox test runner and stdout capture in `task_executor.py`; compression assertions in existing tests
@@ -368,7 +368,7 @@ Phase 3 operationalizes **Plane T** across `core/prompt_builder.py`, `core/llm_p
 * **Definition of Done (DoD):** Staged edits trigger affected-test selection, passing test runs emit ≤120 chars to worker context, and full logs are retrievable via `.yani/evidence/`.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_execute_bash_cleanup.py tests/test_token_bleed.py -v`
 
-### - [ ] Task 26: Emit Token/Cache Telemetry & Surface Per-Wave Metrics in Report
+### - [x] Task 26: Emit Token/Cache Telemetry & Surface Per-Wave Metrics in Report
 
 * **Target File:** `yani_engine/core/telemetry.py`, `skills/report/INSTRUCTIONS.md`, `tests/test_telemetry.py`
 * **Location:** Metric collectors in `telemetry.py`; report template in `skills/report/INSTRUCTIONS.md`; telemetry assertions in `tests/test_telemetry.py`
@@ -376,7 +376,7 @@ Phase 3 operationalizes **Plane T** across `core/prompt_builder.py`, `core/llm_p
 * **Definition of Done (DoD):** All 6 metrics record per wave and `test_telemetry.py` verifies `cache.hit_ratio` calculation and zero-division safety.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_telemetry.py -v`
 
-### - [ ] Task 27: Add `mechanical_rewrite` Wave Type via `ast-grep-py`
+### - [x] Task 27: Add `mechanical_rewrite` Wave Type via `ast-grep-py`
 
 * **Target File:** `pyproject.toml`, `requirements.txt`, `yani_engine/core/types.py`, `yani_engine/core/executor.py`, `yani_engine/core/_gate_core.py`, `skills/yani-skill/scripts/_gate_core.py`, `tests/test_refactoring.py`
 * **Location:** Dependencies; Wave model in `types.py`; wave dispatcher in `executor.py`; `ast_grep_policy` runner in `_gate_core.py` (synced to parity copy)
