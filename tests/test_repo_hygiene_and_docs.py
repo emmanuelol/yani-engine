@@ -82,7 +82,7 @@ def test_gateway_profile_and_architecture_docs_synced():
     assert "npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7" in cfg_doc
 
     arch_doc = (REPO_ROOT / "docs" / "05-architecture.md").read_text(encoding="utf-8")
-    for token in ("Plane A", "Plane B", "Plane C", "Plane T", "claude-plugin/"):
+    for token in ("Plane A", "Plane B", "Plane C", "Plane T", "claude-plugin/", "deepwiki"):
         assert token in arch_doc, f"Missing {token} in docs/05-architecture.md"
     for forbidden in ("Plane D", "Plane O", "Plane E"):
         assert forbidden not in arch_doc, f"Contradictory plane {forbidden} in docs/05-architecture.md"
