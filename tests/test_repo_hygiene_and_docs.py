@@ -106,17 +106,28 @@ def test_readme_and_roadmap_document_phase5_and_four_planes():
         "AuthzMiddleware",
         "yani serve-mcp",
         "yani_gated_execute",
+        "tools/list",
+        "on_request",
     ):
         assert token in readme, f"Missing '{token}' in README.md"
 
     roadmap = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
-    assert "35 / 35" in roadmap
-    assert "Phases 0–5 Done" in roadmap or "Phases 0-5 Done" in roadmap
+    assert "46 / 46" in roadmap
+    assert "Phases 0–5" in roadmap or "Phases 0-5" in roadmap
 
     sota_plan = (REPO_ROOT / "docs" / "plans" / "SOTA-EXECUTION-PLAN-v2.1.md").read_text(encoding="utf-8")
-    assert "`35 / 35`" in sota_plan
-    assert "- [ ] Task 32" not in sota_plan
-    assert "- [ ] Task 33" not in sota_plan
-    assert "- [ ] Task 34" not in sota_plan
-    assert "- [ ] Task 35" not in sota_plan
+    assert "`46 / 46`" in sota_plan
+    assert "T36–T40" in sota_plan
+    for tid in range(32, 47):
+        assert f"- [ ] Task {tid}" not in sota_plan
+
+    uv_lock = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
+    assert 'name = "fastmcp"' in uv_lock
+    assert 'version = "3.4.2"' in uv_lock
+    assert 'name = "ast-grep-py"' in uv_lock
+
+    import tomllib
+
+    py_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert py_ver != "1.0.0"
 

@@ -5,7 +5,7 @@
 
 ---
 
-## 📍 Phase 1: Core Containment & Deterministic Execution (Current — v1.0.0)
+## 📍 Phase 1: Core Containment & Deterministic Execution (Current — v1.0.1)
 - [x] **AST Blast-Radius Guardrails**: CodeGraph AST symbol call-tree indexing with a hard 20-symbol limit.
 - [x] **Zero-Trust Docker Sandbox**: Git worktree isolation (`yani-base:latest`) preventing host environment corruption.
 - [x] **Interactive Diff-Gate**: Shadow `.tmp` file validation with visual diff inspection and instant rollback.
@@ -40,4 +40,4 @@
 See [CONTRIBUTING.md](CONTRIBUTING.md) to propose feature additions or submit Architecture Decision Records (ADRs).
 
 ## 📋 Active Execution Plans
-- [SOTA Execution Plan v2.1 (Four-Plane MCP, Plane-C Gates, AST+LSP Consensus & Token/Cache Engine)](docs/plans/SOTA-EXECUTION-PLAN-v2.1.md) — Phases 0–5 (`35 / 35` tasks completed; Phases 0–5 Done).
+- [SOTA Execution Plan v2.1 (Four-Plane MCP, Plane-C Gates, AST+LSP Consensus & Token/Cache Engine)](docs/plans/SOTA-EXECUTION-PLAN-v2.1.md) — Phases 0–5 + Remediation (`46 / 46` tasks completed; Phases 0–5 + Remediation Done).

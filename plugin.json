@@ -1,6 +1,6 @@
 {
   "name": "yani-engine",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Motor de orquestación y ejecución de agentes autónomos, liviano y determinista.",
   "commands": [
     "commands/start.json",
