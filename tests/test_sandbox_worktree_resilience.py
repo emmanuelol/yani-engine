@@ -318,3 +318,47 @@ def test_mcp_policy_guard_evidence_override_and_plane_b_export(tmp_path):
     assert guard._evidence_dir == ev_dir
     assert guard.is_server_enabled("mcp_language_server") is True
 
+
+@pytest.mark.asyncio
+async def test_execute_bash_ephemeral_copytree_does_not_block_async_event_loop(tmp_path):
+    import asyncio
+    import threading
+    import time
+    from unittest.mock import AsyncMock
+
+    from yani_engine.core.sandbox import execute_bash
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ticks = 0
+    copy_thread_id: int | None = None
+    loop_thread_id = threading.get_ident()
+
+    def slow_copytree(src, dst, **kwargs):
+        nonlocal copy_thread_id
+        copy_thread_id = threading.get_ident()
+        time.sleep(0.15)
+        os.makedirs(dst, exist_ok=True)
+
+    async def fake_exec(cmd_args, **kwargs):
+        return "STDOUT:\nok\nSTDERR:\n"
+
+    async def heartbeat():
+        nonlocal ticks
+        for _ in range(5):
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    with (
+        patch("yani_engine.core.sandbox.shutil.copytree", side_effect=slow_copytree),
+        patch("yani_engine.core.sandbox._safe_async_execute", side_effect=fake_exec),
+        patch("yani_engine.core.sandbox._is_sandbox_warm", new_callable=AsyncMock, return_value=False),
+    ):
+        await asyncio.gather(
+            execute_bash("echo ok", cwd=ws, network_none=True),
+            heartbeat(),
+        )
+
+    assert copy_thread_id is not None and copy_thread_id != loop_thread_id
+    assert ticks == 5
+
