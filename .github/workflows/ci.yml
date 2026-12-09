@@ -69,7 +69,7 @@ jobs:
           AGY_MODEL: "gemini-3.6-flash"
         run: |
           source .venv/bin/activate
-          pytest tests/ -v
+          pytest tests/ -v -m "not plane_c_toolchain" --strict-markers
 
   mcp-supply-chain:
     name: MCP Supply-Chain & Hash Gate
@@ -154,7 +154,7 @@ jobs:
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test claude plugin validate /workspace/claude-plugin --strict
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_adr_contracts.py tests/test_parity_gate.py -k parity -v
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_journal_stdlib.py tests/test_journal_resilience.py tests/test_lite_session_helpers.py tests/test_hook_bridge.py -v
-          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest -v
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest -v --strict-markers
 
   release:
     name: Create GitHub Release
