@@ -52,6 +52,11 @@ class ConsensusBlastRadius:
     blocked: bool
     degraded_ast_only: bool = False
     dependent_files: tuple[str, ...] = ()
+    ast_degraded: bool = False
+
+    @property
+    def degraded(self) -> bool:
+        return self.degraded_ast_only or self.ast_degraded
 
 
 def resolve_enclosing_symbol(
@@ -247,6 +252,7 @@ class WavePlanner:
         line: int = 1,
         max_union_symbols: int = 20,
         lsp_enabled: bool = True,
+        codegraph_enabled: bool | None = None,
         repo_root: Path | None = None,
         policy_guard: McpPolicyGuard | None = None,
     ) -> ConsensusBlastRadius:
@@ -256,7 +262,23 @@ class WavePlanner:
         budgets = getattr(guard, "_span_budgets_ms", DEFAULT_SPAN_BUDGETS_MS)
         query_timeout_s = max(int(budgets.get(SpanBudgetClass.QUERY.value, 5000)), 1) / 1000.0
 
+        lsp_syms: set[SymbolRef] = set()
+        degraded_ast_only = False
+        if not lsp_enabled:
+            degraded_ast_only = True
+        elif "mcp_language_server" not in self.mcp_sessions:
+            raise DependencyGraphError(
+                "LSP circuit/session unavailable; fail-closed consensus aborted"
+            )
+
         ast_syms: set[SymbolRef] = set()
+        ast_degraded = False
+        cg_policy = guard.get_policy("codegraph")
+        use_codegraph = (
+            (bool(cg_policy.enabled) if cg_policy is not None else True)
+            if codegraph_enabled is None
+            else codegraph_enabled
+        )
         if "codegraph" in self.mcp_sessions:
             cg_args = {"target": target_symbol, "projectPath": str(root)}
             guard.authorize_call("codegraph", "codegraph_impact", cg_args)
@@ -270,16 +292,19 @@ class WavePlanner:
             raw_cg = "\n".join(x.text for x in getattr(cg_res, "content", []) if hasattr(x, "text"))
             guard.bound_output("codegraph", "codegraph_impact", raw_cg)
             ast_syms = _parse_ast_impact_payload(raw_cg)
-
-        lsp_syms: set[SymbolRef] = set()
-        degraded_ast_only = False
-        if not lsp_enabled:
-            degraded_ast_only = True
+        elif use_codegraph:
+            raise DependencyGraphError(
+                "CodeGraph circuit/session unavailable; fail-closed consensus aborted"
+            )
         else:
-            if "mcp_language_server" not in self.mcp_sessions:
-                raise DependencyGraphError(
-                    "LSP circuit/session unavailable; fail-closed consensus aborted"
-                )
+            ast_degraded = True
+            logger.warning(
+                "CodeGraph disabled by policy; consensus AST plane omitted for %s:%s",
+                file_path,
+                target_symbol,
+            )
+
+        if lsp_enabled:
             try:
                 lsp_args = {"symbolName": target_symbol, "filePath": file_path, "line": line}
                 guard.authorize_call("mcp_language_server", "references", lsp_args)
@@ -312,6 +337,7 @@ class WavePlanner:
             blocked=len(union) > max_union_symbols,
             degraded_ast_only=degraded_ast_only,
             dependent_files=dep_files,
+            ast_degraded=ast_degraded,
         )
 
     async def _files_are_import_coupled(self, file_a: str, file_b: str) -> bool:
