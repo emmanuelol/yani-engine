@@ -112,13 +112,15 @@ def test_readme_and_roadmap_document_phase5_and_four_planes():
         assert token in readme, f"Missing '{token}' in README.md"
 
     roadmap = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
-    assert "46 / 46" in roadmap
+    assert "51 / 51" in roadmap
     assert "Phases 0–5" in roadmap or "Phases 0-5" in roadmap
 
     sota_plan = (REPO_ROOT / "docs" / "plans" / "SOTA-EXECUTION-PLAN-v2.1.md").read_text(encoding="utf-8")
-    assert "`46 / 46`" in sota_plan
+    assert "`51 / 51`" in sota_plan
     assert "T36–T40" in sota_plan
-    for tid in range(32, 47):
+    for token in ("T47", "T48", "T49", "T50", "T51", "Accepted Risks", "estimate_tokens", "TOCTOU", "ephemeral"):
+        assert token in sota_plan, f"Missing '{token}' in SOTA-EXECUTION-PLAN-v2.1.md"
+    for tid in range(32, 52):
         assert f"- [ ] Task {tid}" not in sota_plan
 
     uv_lock = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")

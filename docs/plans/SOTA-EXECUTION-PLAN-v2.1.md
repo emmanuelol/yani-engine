@@ -14,8 +14,8 @@
 | **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Done | `6 / 6` |
 | **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Done (static hardening completed in T36–T44) | `4 / 4` |
 | **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Done | `4 / 4` |
-| **Phase 5 Remediation** | Engine Parity, Supply-Chain Lockfile & Release Hardening | T36–T46 | Done | `11 / 11` |
-| **Total** | | **T1–T46** | **100%** | **`46 / 46`** |
+| **Phase 5 Remediation** | Engine Parity, Supply-Chain Lockfile, QA Gaps & Release Hardening | T36–T51 | Done | `16 / 16` |
+| **Total** | | **T1–T51** | **100%** | **`51 / 51`** |
 
 ### Quick Checklist
 
@@ -60,7 +60,7 @@
   - [x] Task 33: Register Facade Tools, Sandbox-Routed Audit, CLI Entrypoint & Tool Tests
   - [x] Task 34: Complete Concurrency, Isolation & Gated-Execute Security Suite
   - [x] Task 35: Finalize Documentation, Release Parity & Full-Suite Gate
-- **Phase 5 Remediation & Release Hardening (`T36–T46`):**
+- **Phase 5 Remediation & Release Hardening (`T36–T51`):**
   - [x] Task 36: Unify Engine MCP Connector on the Pinned Plane-B Path
   - [x] Task 37: Enforce Per-Call Circuit Breaker & Unify `fail_closed` Timeout Semantics
   - [x] Task 38: Pin Planner Impact CLI & Remove Silent Fail-Open
@@ -71,7 +71,12 @@
   - [x] Task 43: Replace CI Dynamic `snyk-agent-scan` Step with Static Zero-Execution Poisoning Gate
   - [x] Task 44: Resync `uv.lock` & Add CI `uv lock --check`
   - [x] Task 45: Per-Client Quota Identity & Document `stdio` Authz Boundary
-  - [x] Task 46: Reconcile Plan Tracker, Docs & Release Version (`1.0.1`)
+  - [x] Task 46: Reconcile Plan Tracker, Docs, Accepted Risks & Release Version (`1.0.1`)
+  - [x] Task 47: Full Offline Container Verification Gate (`Dockerfile.test --network=none`)
+  - [x] Task 48: Fail-Closed / Flagged CodeGraph Absence in Consensus
+  - [x] Task 49: Offload Ephemeral Sandbox Copy Off Event Loop (Downgraded: Regression Check)
+  - [x] Task 50: Unify Gitleaks `dir` Scan Mode Across Facade Audit Paths
+  - [x] Task 51: Guard Sub-Marker `bound_output` Limits Without Slicing `artifact_ref`
 
 ---
 
@@ -501,10 +506,21 @@ Phase 5 exposes `yani_engine/mcp_server.py` (FastMCP) on top of the modules hard
 
 ---
 
-# Phase 5 Remediation & Release Hardening (`T36–T46`)
+# Phase 5 Remediation & Release Hardening (`T36–T51`)
 
-Engine-runtime Plane-B parity, fail-closed circuit/pin enforcement, static CI supply-chain scanning, `.gitleaks.toml` / `_gate_core.py` `.yani` scoping, lockfile synchronization (`uv.lock`), session-scoped quota tests, and v1.0.1 bundle verification (completed via `R-01`..`R-06` before merge to `main`):
+Engine-runtime Plane-B parity, fail-closed circuit/pin enforcement, static CI supply-chain scanning, `.gitleaks.toml` / `_gate_core.py` `.yani` scoping, lockfile synchronization (`uv.lock`), session-scoped quota tests, QA micro-task closures (`M-01`..`M-05`), and v1.0.1 bundle verification (completed via `R-01`..`R-06` and `M-01`..`M-05` before merge to `main`):
 
 - **Engine Plane-B & Breakers (T36–T41):** `connect_mcp` delegates `codegraph` + `mcp_language_server` to `connect_plane_b_sessions` with pinned `context7@4.9.7`, enforces per-call `PersistentCircuitBreaker` checks and unified `fail_closed` timeouts in both `invoke_mcp_tool` and `mcp_wrapper`, pins `WavePlanner._get_file_impact`, locks `lsp:mcp_language_server` in `.mcp.hashes.json` without `require_lockfile_pin=False` or bare-server hash fallbacks.
 - **Plane-C & CI Hygiene (T42–T45):** `.gitleaks.toml` and `_gate_core.py` exclude `.yani`/`.git` before evidence offload (3-way parity synced); CI replaces `snyk-agent-scan --dangerously-run-mcp-servers` with zero-execution `--scan-poisoning`, live LSP pin deps, and `uv lock --check`; `docs/02-configuration.md` and `README.md` document the `stdio` (`tools/list` local trusted) vs HTTP (`on_request` gated) authz boundary.
-- **Release Gate (T46):** Synchronized 5-manifest version SSOT (`1.0.1`), `uv.lock`, `ROADMAP.md`, and `claude-plugin/` bundle.
+- **Release & Offline Container Gate (T46–T47):** Synchronized 5-manifest version SSOT (`1.0.1`), `uv.lock`, `ROADMAP.md`, `claude-plugin/` bundle, and rebuilt offline `Dockerfile.test` gate (`uv lock --check --offline`, parity, bundle, frontmatter, pins, poisoning, plugin validate, `ruff check .`, `pytest -v`).
+- **QA Audit Micro-Tasks (T48–T51):**
+  - **T48 (`M-01`):** `WavePlanner.compute_consensus_blast_radius` (`yani_engine/core/planner.py`) raises `DependencyGraphError` fail-closed when `codegraph` is policy-enabled and absent, or sets explicit `ast_degraded=True` flag when policy-disabled.
+  - **T49 (`M-02`, downgraded to regression assertion):** Confirmed `sandbox.py` `execute_bash` already wraps `shutil.copytree` inside `asyncio.to_thread(...)`; locked with `test_execute_bash_ephemeral_copytree_does_not_block_async_event_loop` (`tests/test_sandbox_worktree_resilience.py`).
+  - **T50 (`M-03`):** Unified `gitleaks_mode="dir"` across `_default_sandbox_audit`, `yani_diff_audit`, and `yani_gated_execute` (`yani_engine/mcp_server.py`) with verdict-parity coverage.
+  - **T51 (`M-04`):** Guarded `McpPolicyGuard.bound_output` (`yani_engine/core/mcp_policy.py`) sub-marker budget limits (`limit < len(marker)`) using a bounded JSON fallback ladder (`{"truncated":true}`, `{"t":1}`, `{}`, `""`) without slicing `artifact_ref`.
+
+### Accepted Risks (Documented Under T46)
+
+- **`estimate_tokens` Heuristic Approximation (`yani_engine/core/mcp_authz.py`):** Uses deterministic `max(1, (len(text) + 3) // 4)` character-ratio accounting (`0` for empty strings) rather than invoking a model-specific tokenizer, preserving offline zero-dependency predictability for schema budgets and hourly token quotas.
+- **Narrow Symlink TOCTOU Window (`yani_engine/mcp_server.py` / `mcp_authz.py`):** `resolve_allowed_workspace` and `_resolve_contained_path` validate resolved path containment prior to file open/write; a sub-millisecond local symlink race within an already allowlisted trusted workspace is accepted within the local-facade threat model while subprocess/container execution stays sandbox-isolated.
+- **Ephemeral Command-Mutation Discard Semantics (`yani_engine/core/sandbox.py` / `mcp_server.py`):** In `yani_gated_execute`, explicit `target_file` mutations apply atomically with rollback support against the workspace while optional `execute_bash` verification commands run inside an ephemeral `.yani/ephemeral_<hex>` copy (`--network=none`) whose command side-effects are intentionally discarded rather than back-propagated.
