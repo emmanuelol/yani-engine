@@ -132,3 +132,6 @@ def test_adr_004_exists_and_freezes_four_plane_contracts():
     assert "McpPolicyGuard" in text
     assert "policies/yani-safety.toml" in text
     assert ".mcp.hashes.json" in text
+    assert "--scan-poisoning" in text
+    assert "mcp-scan" in text
+    assert "zero-execution" in text or "Zero-execution" in text

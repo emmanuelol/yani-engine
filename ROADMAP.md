@@ -40,4 +40,4 @@
 See [CONTRIBUTING.md](CONTRIBUTING.md) to propose feature additions or submit Architecture Decision Records (ADRs).
 
 ## 📋 Active Execution Plans
-- [SOTA Execution Plan v2.1 (Four-Plane MCP, Plane-C Gates, AST+LSP Consensus & Token/Cache Engine)](docs/plans/SOTA-EXECUTION-PLAN-v2.1.md) — Phases 0–5 + Remediation (`51 / 51` tasks completed; Phases 0–5 + Remediation Done).
+- [SOTA Execution Plan v2.1 (Four-Plane MCP, Plane-C Gates, AST+LSP Consensus & Token/Cache Engine)](docs/plans/SOTA-EXECUTION-PLAN-v2.1.md) — Phases 0–5 + Remediation + DOC-01 (`61 / 61` tasks completed; Phases 0–5 + Remediation + DOC-01 Done).
