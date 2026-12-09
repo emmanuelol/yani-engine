@@ -2,7 +2,8 @@
 
 **The Production-Grade Safety Harness for Autonomous AI Coding Agents.**
 
-[![Tests](https://img.shields.io/badge/tests-203%20passed-success.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-339%20passed-success.svg)](tests/)
+[![Release](https://img.shields.io/badge/release-v1.0.1-informational.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
 [![Sandbox](https://img.shields.io/badge/sandbox-Zero--Trust%20Docker-orange.svg)](Dockerfile)
 [![Observability](https://img.shields.io/badge/telemetry-OpenTelemetry%20%7C%20OTLP-purple.svg)](yani_engine/core/telemetry.py)
@@ -18,7 +19,7 @@ Autonomous AI coding agents fail not from lack of capability, but from lack of *
 
 ![yani-engine Hero Demo](assets/yani-engine-demo.gif)
 
-> **In the demo above:** `yani-engine` intercepts a wide refactor, queries CodeGraph to measure the symbol call tree, detects an unsafe blast radius (42 symbols > 20 limit), activates a **Fail-Closed** block, autonomously decomposes the mutation into atomic waves, and pauses for human Diff-Gate authorization.
+> **In the demo above:** `yani-engine` intercepts a wide refactor, computes canonical `|AST ∪ LSP|` blast radius across `CodeGraph` and `mcp-language-server` (`SymbolRef` union), detects an unsafe radius (42 symbols > 20 limit), activates a **Fail-Closed** block, autonomously decomposes the mutation into atomic waves, and pauses for human Diff-Gate authorization.
 
 ---
 
@@ -26,7 +27,7 @@ Autonomous AI coding agents fail not from lack of capability, but from lack of *
 
 | Risk Vector | Unbounded Agent Frameworks | `yani-engine` Deterministic Harness |
 | :--- | :--- | :--- |
-| **Blast Radius** | Unchecked multi-file edits risk cascading repo breakage | **Hard AST Limit ( $\le 20$ symbols)** via CodeGraph reference trees |
+| **Blast Radius** | Unchecked multi-file edits risk cascading repo breakage | **Canonical AST ∪ LSP Limit ($\lvert AST \cup LSP \rvert \le 20$)** on `SymbolRef` (`CodeGraph` + `mcp-language-server`) |
 | **Execution Safety** | Executes code directly on host machine | **Zero-Trust Docker Sandbox** isolated in ephemeral Git worktrees |
 | **Review & Rollback** | Commits directly or leaves dirty working trees | **Interactive Diff-Gate** with shadow copies & 1-click rollback |
 | **Process Resilience** | Hanging external tools deadlock agent loops | **Stateful Circuit Breakers** with fail-closed timeouts (5s) |
@@ -90,22 +91,39 @@ The isolated `claude-plugin/` bundle intentionally omits the Python engine. With
 /plugin install yani-engine@yani-engine-marketplace
 ```
 
+### 4. `yani-mcp` FastMCP Facade (`yani serve-mcp`)
+
+Start the keyless read/verify MCP facade over Unix domain sockets or loopback HTTP without LLM provider keys:
+
+```bash
+export YANI_MCP_TOKEN="replace-with-strong-bearer-secret"
+
+# Default 4-tool read/verify facade (Unix socket, atomic 0600 mode via umask before bind)
+yani serve-mcp --transport unix --socket ~/.yani/mcp.sock --allow-workspace /path/to/repo
+
+# Opt-in gated mutation tool (yani_gated_execute routed through sandbox + Plane-C + Diff-Gate)
+yani serve-mcp --transport unix --socket ~/.yani/mcp.sock --allow-workspace /path/to/repo --expose-gated-execute
+```
+
 ---
 
 ## 🛡️ Core Safety & Containment Pillars
 
-### 1. AST Blast-Radius Analysis (CodeGraph)
+### 1. AST + LSP Blast-Radius Consensus (`CodeGraph` + `mcp-language-server`)
 ```mermaid
 flowchart LR
-    A["Target File / Symbol"] -->|"Query AST Bounds"| B["CodeGraph Indexer"]
-    B -->|"Build Call Graph"| C{"Calculate Blast Radius"}
-    C -->|"Affected Symbols <= 20"| D["✅ Approve Staged Mutation"]
-    C -->|"Affected Symbols > 20"| E["❌ Hard Block: Blast Radius Exceeded"]
-    C -->|"Timeout / Failure"| F["🚫 Fail-Closed: Operation Blocked"]
+    A["Target File / Symbol"] -->|"Query AST"| B1["CodeGraph (AST)"]
+    A -->|"Query References"| B2["mcp-language-server (LSP)"]
+    B1 -->|"SymbolRef Set"| C["Union |AST ∪ LSP|"]
+    B2 -->|"SymbolRef Set"| C
+    C -->|"|AST ∪ LSP| <= 20"| D["✅ Approve Staged Mutation"]
+    C -->|"|AST ∪ LSP| > 20"| E["❌ Hard Block: Blast Radius Exceeded"]
+    C -->|"Timeout or Policy-Enabled Session Absent"| F["🚫 Fail-Closed: Operation Blocked"]
+    C -->|"Policy-Disabled Plane"| G["⚠️ Explicit degraded_ast_only / ast_degraded Flag"]
 ```
-* Queries Abstract Syntax Tree call graphs before touching code.
-* **20-Symbol Cap**: If a proposed change cascades to $>20$ external symbols, the mutation is blocked and forced into atomic wave decomposition.
-* **Fail-Closed Ceiling**: If graph indexing times out (5-second hard ceiling), mutations are rejected.
+* Unions AST call trees (`codegraph`) and cross-paradigm LSP references (`mcp-language-server`) over canonical `SymbolRef` identities (`repo_relpath::qualified_name`).
+* **Canonical `|AST ∪ LSP| <= 20` Cap**: If the union affects $>20$ external symbols, mutation is blocked and forced into atomic wave decomposition.
+* **Fail-Closed & Explicit Degradation**: Missing or timed-out sessions fail closed when policy-enabled; policy-disabled planes emit explicit `degraded_ast_only` or `ast_degraded` flags (never silent fail-open).
 
 ### 2. Zero-Trust Sandbox (Git Worktree Isolation)
 * Sub-agents execute testing and bash operations inside isolated Docker containers (`yani-base:latest`).
@@ -117,12 +135,22 @@ flowchart LR
 * Rejecting a change immediately restores the pristine original without side effects.
 
 ### 4. Stateful MCP Circuit Breakers
-* External subprocesses (`npx` codegraph, context7) are protected by a stateful `PersistentCircuitBreaker`.
-* Fast-fails after 3 consecutive errors to prevent event loop starvation; probes in `HALF-OPEN` state for automatic recovery.
+* Plane-A/B servers (`codegraph`, `mcp-language-server`, `context7`, `deepwiki`) resolve via `shutil.which` (pre-baked binaries) with pinned `npx --no-install @pkg@<semver>` fallback (zero `--yes` / `@latest`).
+* Protected by `PersistentCircuitBreaker`: `is_open()` is enforced **per call** in both `invoke_mcp_tool` and `mcp_wrapper` (not only at connect), fast-failing after 3 consecutive errors and probing via `HALF-OPEN` recovery with unified `fail_closed` timeout exceptions vs `fail_open` unavailable envelopes.
 
 ### 5. Pydantic Tool Bouncers & Token Guardrails
 * State mutations (`update_task_registry_row`, `register_task_batch`) validate payloads against strict Pydantic schemas before acquiring memory mutexes.
 * Malformed LLM error dumps are strictly capped at $\le 1600$ characters with a `[TRUNCATED]` warning, eliminating token-bleed death spirals.
+
+### 6. Zero-Trust MCP Supply Chain
+* Third-party MCP surfaces are version-pinned across composable `profiles/*.mcp.json` and runtime-hash-pinned per `(profile, server)` in `.mcp.hashes.json` (no bare-server fallback).
+* `scripts/verify_mcp_hashes.py` enforces `--check-pins` (rejects `-y`/`--yes`/`@latest`), `--check-hashes [--local-only]` (runtime `tools/list` + surface-env SHA-256 verification), and `--scan-poisoning` (static zero-execution poisoning & shell/injection check in the CI `mcp-supply-chain` gate).
+* `McpPolicyGuard` verifies pins unconditionally at connect and revokes sessions immediately on unexpected `tools/list` mutations (`listChanged`).
+
+### 7. Plane-C Deterministic Security & Parity Gates
+* Pre-LLM stdlib `_gate_core.py` harness executes `gitleaks`, `semgrep`, `trivy`, and `ast_grep_policy` deterministically outside model discretion.
+* Emits 4-state `GateStatus` verdicts (`passed`, `failed`, `skipped_missing_tool`, `skipped_policy`), offloads raw findings to `.yani/evidence/`, and bounds worker digests to `<= 1200` chars.
+* Maintains 3-way SHA-256 byte parity across `yani_engine/core/_gate_core.py`, `skills/yani-skill/scripts/_gate_core.py`, and `claude-plugin/skills/yani-skill/scripts/_gate_core.py`.
 
 ---
 
@@ -133,6 +161,8 @@ Senior engineering leadership is defined by conscious tradeoffs:
 * **[ADR-001: Markdown AST DOM (`memory.md`) Over SQLite](docs/adrs/ADR-001-memory-md-over-sqlite.md)**: We deliberately chose a Markdown AST DOM (`markdown-it-py`) over an embedded SQLite database. This guarantees human-readability, git-trackability of all agent decisions, and zero external DB dependencies, while mitigating concurrency risks via `MultiLoopAsyncLock` and atomic disk flushes.
 * **[ADR-002: Multi-Host Extension & Hook Contracts (Ruta B)](docs/adrs/ADR-002-multi-host-contracts.md)**: Empirically validated 3-host topology (`agy` + Gemini CLI + Claude Code) using an isolated real-copy `claude-plugin/` bundle (zero symlinks) built and checked deterministically via `scripts/build_claude_bundle.py`, with a stdlib-only `hook_bridge.py` enforcing `plan.json` and diff gates.
 * **[ADR-003: Durable Session Journal & Cross-Host Resume](docs/adrs/ADR-003-durable-session-journal.md)**: Shared, crash-safe local execution journal in `.yani/journal/` (`schema_version: 1`, cooperative `.lock`, selective `fsync`, secret redaction, `0o700`/`0o600` permissions, 50 MB LRU blob cap) supporting cross-host pause/resume (`yani pause` / `yani resume` and `/yani-skill` `save_plan.py` / `resume_session.py`) while preserving `memory.md` as Task Registry SSOT.
+* **[ADR-004: Four-Plane MCP Governance, Deterministic Gates & Token Budgets](docs/adrs/ADR-004-four-plane-mcp-and-token-budgets.md)**: Partitions execution into Orthogonal Planes A/B/C/T under `policies/yani-safety.toml` Schema `2.0`, `McpPolicyGuard`, `.mcp.hashes.json`, and the static zero-execution `--scan-poisoning` CI walker (replacing dynamic third-party server execution).
+* **[Accepted Risks (`v1.0.1`)](docs/plans/SOTA-EXECUTION-PLAN-v2.1.md#accepted-risks-documented-under-t46)**: Explicit documentation of the `estimate_tokens` character-ratio heuristic, narrow local symlink TOCTOU window, and `execute_bash` ephemeral command-mutation discard semantics.
 * **Vendor Tiering (Brain vs Hands)**: Heavy architectural refactors (`large` effort) route to cloud models (Gemini Pro or Anthropic Claude Sonnet via `YANI_PROVIDER=anthropic`), while small tasks route to fast/local models (Gemini Flash, Claude Haiku, or Ollama/vLLM) to conserve budget.
 * **[ROADMAP.md](ROADMAP.md)**: Detailed phase milestones spanning local containment, enterprise OTel visualizers, and distributed multi-agent mesh.
 
@@ -145,7 +175,7 @@ Senior engineering leadership is defined by conscious tradeoffs:
 | **Execution** | Autonomous multi-agent background waves | Single-turn, interactive developer pairing |
 | **Sandbox** | Zero-trust Docker container (`yani-base:latest`) | Native workspace branch (`yani/T-XX`) |
 | **State** | Persistent `memory.md` DOM state & checkpoints | Transient branch isolation & `plan.json` |
-| **Safety Gate** | CodeGraph AST impact + Diff-Gate | Historical git co-change + Diff-Audit |
+| **Safety Gate** | `AST ∪ LSP` consensus (`SymbolRef`) + Plane-C + Diff-Gate | Historical git co-change + Diff-Audit |
 | **Command** | `/yani-engine start`, `/yani-engine execute` | `/yani-skill implement "..."` |
 | **Best For** | Massive repo refactors & background tasks | Daily feature development & quick bug fixes |
 
@@ -157,6 +187,10 @@ Senior engineering leadership is defined by conscious tradeoffs:
 graph TD
     CLI["yani_engine/cli/main.py"] -->|"Hydrates Config"| CFG["yani_engine/core/config.py"]
     CLI -->|"Dispatches"| ORC["yani_engine/core/orchestrator.py"]
+    CLI -->|"serve-mcp"| FACADE["yani_engine/mcp_server.py (yani-mcp)"]
+    
+    FACADE -->|"Bearer / Allowlist / Quota"| AUTHZ["AuthzMiddleware (core/mcp_authz.py)"]
+    FACADE -->|"Plane-B / Plane-C"| PL
     
     ORC -->|"Distributed Spans"| TEL["yani_engine/core/telemetry.py"]
     ORC -->|"Command Handlers"| CMD["yani_engine/commands/"]
@@ -169,7 +203,7 @@ graph TD
     ORC -->|"Pydantic Bouncer & AST DOM"| ST["yani_engine/core/state.py"]
     ORC -->|"Semantic Wave Planning"| PL["yani_engine/core/planner.py"]
     
-    ORC -->|"Resilient Circuit Breaker"| MCP["CodeGraph & Context7"]
+    ORC -->|"Per-Call Circuit Breaker"| MCP["Plane A/B: CodeGraph + mcp-language-server + Context7 + DeepWiki"]
     ORC -->|"Provider Interface"| LLM["yani_engine/core/llm_provider.py"]
     
     LLM --> Gemini["GeminiProvider"]
@@ -211,13 +245,20 @@ sequenceDiagram
   * `yani_engine_llm_latency_seconds`: Vendor round-trip latency histogram.
   * `yani_engine_mcp_tool_duration_seconds`: MCP tool execution latency.
   * `yani_engine_circuit_breaker_events_total`: Metric tracking trips and resets.
+  * `yani.consensus_disagreement_total`: Symmetrical disagreement `|AST ^ LSP|` counter across Plane-B consensus runs.
+  * `yani.tokens.input`: Plane-T uncached input token counter per model/wave.
+  * `yani.tokens.output`: Plane-T output token counter per model/wave.
+  * `yani.tokens.cache_read`: Plane-T prompt-cache read token counter.
+  * `yani.tokens.cache_write`: Plane-T prompt-cache creation token counter.
+  * `yani.tokens.schema_per_turn`: Plane-T tool-schema tokens sent per turn histogram.
+  * `yani.cache.hit_ratio`: Plane-T prompt-cache hit ratio histogram per wave/provider.
 * **OTLP / Structlog Export**: Export directly to Jaeger, Grafana Tempo, or Honeycomb via `--otlp-endpoint`.
 
 ---
 
 ## 🔄 Command Summary
 
-* **/yani-engine start**: Ingests requirements, evaluates AST blast radius, and maps an atomic task plan.
+* **/yani-engine start**: Ingests requirements, evaluates `|AST ∪ LSP|` blast radius, and maps an atomic task plan.
 * **/yani-engine execute**: Dispatches tasks in parallel waves through the Docker sandbox.
 * **/yani-engine iterate**: Refines existing plans based on new user requirements.
 * **/yani-engine audit**: Autonomous QA Harness loop testing completed tasks and generating fix tasks.
@@ -225,7 +266,7 @@ sequenceDiagram
 * **/yani-engine resume**: Recovers interrupted or paused sessions from disk checkpoints and reconciles `.yani/journal/` with `memory.md` and live `git` drift (fail-closed on `git_drift` unless confirmed interactively or overridden with `--force`).
 * **/yani-engine pause**: Pauses the active engine session (`yani pause --next-scope "..."`) and writes a durable handoff to `.yani/journal/`.
 * **/yani-engine rollback**: Restores working tree from `.yani/rollbacks/` checkpoints.
-* **/yani-engine report**: Summarizes CodeGraph impact, token usage, and completed waves.
+* **/yani-engine report**: Summarizes `|AST ∪ LSP|` blast-radius impact, token usage, and completed waves.
 * **/yani-engine update-docs**: Synchronizes repository documentation with codebase state.
 * **/yani-engine status**: Displays task registry state and CodeGraph health.
 * **/yani-engine serve-mcp (`yani serve-mcp`)**: Starts the `yani-mcp` FastMCP read/verify facade without requiring LLM API keys.
@@ -253,7 +294,7 @@ Per [ADR-004](docs/adrs/ADR-004-four-plane-mcp-and-token-budgets.md), all execut
 
 ## 🧪 Verification & Test Suite
 
-Run the full automated test suite (203 unit, integration, and chaos tests):
+Run the full automated test suite (339 unit, integration, and chaos tests):
 
 ```bash
 pytest tests/ -q
