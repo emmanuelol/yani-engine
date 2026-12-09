@@ -238,6 +238,27 @@ def _run_gate(
             duration_ms=dur_ms,
         )
 
+    had_findings = bool(findings)
+    findings = [
+        f
+        for f in findings
+        if isinstance(f, dict)
+        and not _is_excluded_path(
+            str(
+                f.get("File")
+                or f.get("file")
+                or f.get("path")
+                or f.get("target")
+                or f.get("SymlinkFile")
+                or ""
+            ),
+            exclude_dirs,
+        )
+    ]
+    if had_findings and not findings and status == "failed":
+        status = "passed"
+        note = ""
+
     redacted_findings = _redact_obj(findings)
     ev_dir = evidence_dir or (repo_root / ".yani" / "evidence")
     artifact_ref = _write_evidence(
@@ -275,6 +296,15 @@ def run_gitleaks(
     """Run offline gitleaks with --redact and .yani/.git exclusions."""
     def _build(cfg: dict[str, Any], _excl: list[str]) -> list[str]:
         effective_mode = mode or str(cfg.get("mode", "git"))
+        cfg_args: list[str] = []
+        local_cfg = repo_root / ".gitleaks.toml"
+        if local_cfg.is_file():
+            cfg_args = ["--config", str(local_cfg)]
+        else:
+            bundled_cfg = _find_bundled_file(".gitleaks.toml")
+            if bundled_cfg is not None:
+                cfg_args = ["--config", str(bundled_cfg)]
+
         if effective_mode == "dir":
             return [
                 "gitleaks",
@@ -285,6 +315,7 @@ def run_gitleaks(
                 "json",
                 "--report-path",
                 "/dev/stdout",
+                *cfg_args,
                 ".",
             ]
         return [
@@ -297,6 +328,7 @@ def run_gitleaks(
             "json",
             "--report-path",
             "/dev/stdout",
+            *cfg_args,
         ]
 
     def _parse(rc: int, stdout: str, stderr: str, excl: list[str]) -> tuple[str, list[dict[str, Any]], str]:
