@@ -146,6 +146,7 @@ async def run_scoped_diagnostics_sweep(
     pre_sources: dict[str, str],
     post_sources: dict[str, str],
     lsp_enabled: bool = True,
+    repo_root: Path | None = None,
 ) -> tuple[bool, str]:
     """Run scoped post-edit LSP diagnostics under SpanBudgetClass.DIAGNOSTICS_SWEEP (30000ms)."""
     export_changed = compute_export_changed(pre_sources, post_sources)
@@ -162,7 +163,11 @@ async def run_scoped_diagnostics_sweep(
     if "mcp_language_server" not in sessions:
         raise RuntimeError("LSP diagnostics session unavailable (fail-closed)")
 
-    guard = getattr(orchestrator, "mcp_policy_guard", None) or McpPolicyGuard.from_repo(Path.cwd())
+    target_root = Path(repo_root or getattr(orchestrator, "repo_root", None) or Path.cwd()).resolve()
+    guard = getattr(orchestrator, "mcp_policy_guard", None) or McpPolicyGuard.from_repo(
+        target_root,
+        evidence_dir=target_root / ".yani" / "evidence",
+    )
     raw_budgets = getattr(guard, "_span_budgets_ms", None)
     if isinstance(raw_budgets, dict) and SpanBudgetClass.DIAGNOSTICS_SWEEP.value in raw_budgets:
         sweep_timeout_ms = float(raw_budgets[SpanBudgetClass.DIAGNOSTICS_SWEEP.value])

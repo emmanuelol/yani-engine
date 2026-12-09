@@ -6,6 +6,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+from pathlib import Path
 
 
 def _is_sandbox_warm_sync(worker_id: str) -> bool:
@@ -201,6 +202,7 @@ async def _safe_async_execute(
     timeout: int = 120,
     max_bytes: int = 131072,
     env: dict[str, str] | None = None,
+    cwd: str | None = None,
 ) -> str:
     """
     Executes a subprocess asynchronously, draining streams non-blockingly
@@ -211,10 +213,11 @@ async def _safe_async_execute(
         process = await asyncio.create_subprocess_exec(
             *cmd_args,
             env=env,
+            cwd=cwd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=1024 * 1024,
-            start_new_session=True
+            start_new_session=True,
         )
     except Exception as e:
         return f"Error initiating subprocess: {str(e)}"
@@ -272,8 +275,17 @@ async def _safe_async_execute(
         if not stderr_task.done():
             stderr_task.cancel()
 
-async def execute_bash(command: str, sandbox_mode: str = "yani-base", task_id: str = None, worker_id: str = None) -> str:
-    work_dir = os.getcwd() if sandbox_mode == "native" else "/workspace"
+async def execute_bash(
+    command: str,
+    sandbox_mode: str = "yani-base",
+    task_id: str = None,
+    worker_id: str = None,
+    *,
+    cwd: str | Path | None = None,
+    network_none: bool = False,
+) -> str:
+    host_cwd = Path(cwd).resolve() if cwd is not None else Path.cwd()
+    work_dir = str(host_cwd) if sandbox_mode == "native" else "/workspace"
     q_work_dir = shlex.quote(work_dir)
     wt_env = build_worktree_env(work_dir)
     env_wrapper = (
@@ -285,29 +297,42 @@ async def execute_bash(command: str, sandbox_mode: str = "yani-base", task_id: s
     user_map = f"{os.getuid()}:{os.getgid()}"
 
     if sandbox_mode == "native":
-        return await _safe_async_execute(["bash", "-c", env_wrapper], timeout=120, env=wt_env)
+        return await _safe_async_execute(
+            ["bash", "-c", env_wrapper],
+            timeout=120,
+            env=wt_env,
+            cwd=str(host_cwd),
+        )
         
     elif sandbox_mode and sandbox_mode.startswith("compose:"):
         service_name = sandbox_mode.split(":")[1]
         return await _safe_async_execute(
             ["docker", "compose", "exec", "-T", "--user", user_map, service_name, "/bin/bash", "-c", env_wrapper],
-            timeout=300
+            timeout=300,
+            cwd=str(host_cwd),
         )
 
     else:
         image = "yani-base:latest"
         if sandbox_mode and sandbox_mode.startswith("docker:"):
             image = sandbox_mode.split(":")[1]
-        elif sandbox_mode == "auto" and os.path.exists("Dockerfile"):
+        elif sandbox_mode == "auto" and (host_cwd / "Dockerfile").exists():
             image = "yani-custom-fallback"
-            await asyncio.to_thread(subprocess.run, ["docker", "build", "-t", image, "."], check=True, capture_output=True, text=True)
+            await asyncio.to_thread(
+                subprocess.run,
+                ["docker", "build", "-t", image, "."],
+                cwd=str(host_cwd),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
         active_id = worker_id or task_id
         
         # TASK 1: Implement non-blocking state check for active container status
         if active_id and await _is_sandbox_warm(active_id):
             import hashlib
-            project_hash = hashlib.md5(os.getcwd().encode()).hexdigest()[:8]
+            project_hash = hashlib.md5(str(host_cwd).encode()).hexdigest()[:8]
             container_name = f"yani-sandbox-{project_hash}-{active_id}"
             
             return await _safe_async_execute(
@@ -316,22 +341,44 @@ async def execute_bash(command: str, sandbox_mode: str = "yani-base", task_id: s
             )
         else:
             import uuid
-            ephemeral_dir = os.path.abspath(f".yani/ephemeral_{uuid.uuid4().hex[:8]}")
+            ephemeral_dir = str(host_cwd / ".yani" / f"ephemeral_{uuid.uuid4().hex[:8]}")
             ignore_patterns = shutil.ignore_patterns(
                 ".git", ".venv", "venv", "env", ".pytest_cache", "__pycache__", 
                 "node_modules", ".yani", ".codegraph", "*.tmp", "*.bak", "shadow_*"
             )
-            shutil.copytree(os.getcwd(), ephemeral_dir, ignore=ignore_patterns, dirs_exist_ok=True)
+            await asyncio.to_thread(
+                shutil.copytree,
+                str(host_cwd),
+                ephemeral_dir,
+                ignore=ignore_patterns,
+                dirs_exist_ok=True,
+            )
             
             try:
-                return await _safe_async_execute(
-                    ["docker", "run", "--rm", 
-                     "--user", user_map,
-                     "--memory=1500m", "--memory-swap=1500m",
-                     "-v", f"{ephemeral_dir}:/workspace:rw", "-w", "/workspace", 
-                     image, "/bin/bash", "-c", env_wrapper],
-                    timeout=300
+                docker_cmd = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--user",
+                    user_map,
+                    "--memory=1500m",
+                    "--memory-swap=1500m",
+                ]
+                if network_none:
+                    docker_cmd.append("--network=none")
+                docker_cmd.extend(
+                    [
+                        "-v",
+                        f"{ephemeral_dir}:/workspace:rw",
+                        "-w",
+                        "/workspace",
+                        image,
+                        "/bin/bash",
+                        "-c",
+                        env_wrapper,
+                    ]
                 )
+                return await _safe_async_execute(docker_cmd, timeout=300)
             finally:
                 # TASK 3: Escalated Ephemeral Directory Cleanup
                 if os.path.exists(ephemeral_dir):

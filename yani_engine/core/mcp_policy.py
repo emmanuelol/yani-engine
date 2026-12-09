@@ -83,6 +83,7 @@ class McpServerPolicy(BaseModel):
     allowed_tools: tuple[str, ...] = ()
     blocked_tools: tuple[str, ...] = ()
     allow_private_repo_queries: bool = True
+    enabled: bool = True
 
 
 class ToolEnvelope(BaseModel):
@@ -166,7 +167,12 @@ class McpPolicyGuard:
         self._frozen_tool_arrays: dict[str, str] = {}
 
     @classmethod
-    def from_repo(cls, repo_root: Path) -> McpPolicyGuard:
+    def from_repo(
+        cls,
+        repo_root: Path,
+        *,
+        evidence_dir: Path | None = None,
+    ) -> McpPolicyGuard:
         """Load policy & lockfile from repo_root, falling back to bundled ENGINE_ROOT."""
         policies: dict[str, McpServerPolicy] = {}
         span_budgets = dict(DEFAULT_SPAN_BUDGETS_MS)
@@ -207,6 +213,7 @@ class McpPolicyGuard:
                         allow_private_repo_queries=bool(
                             cfg.get("allow_private_repo_queries", True)
                         ),
+                        enabled=bool(cfg.get("enabled", True)),
                     )
 
         lock_path = repo_root / lockfile_rel
@@ -226,11 +233,15 @@ class McpPolicyGuard:
             policies=policies,
             lockfile_hashes=lockfile_hashes,
             span_budgets_ms=span_budgets,
-            evidence_dir=repo_root / ".yani" / "evidence",
+            evidence_dir=evidence_dir or (repo_root / ".yani" / "evidence"),
         )
 
     def get_policy(self, server: str) -> McpServerPolicy | None:
         return self._policies.get(server)
+
+    def is_server_enabled(self, server: str) -> bool:
+        policy = self._policies.get(server)
+        return bool(policy is not None and policy.enabled)
 
     def timeout_ms_for(self, server: str) -> int:
         policy = self._policies.get(server)

@@ -29,11 +29,13 @@ import asyncio
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -512,3 +514,110 @@ async def connect_mcp(
     orchestrator.is_codegraph_active = any(
         name.startswith("codegraph_") for name in existing_names
     )
+
+
+async def connect_plane_b_sessions(
+    exit_stack: AsyncExitStack,
+    repo_root: Path,
+    policy_guard: McpPolicyGuard | None = None,
+) -> dict[str, Any]:
+    """Connect enabled Plane-B MCP servers (`codegraph`, `mcp_language_server`) under McpPolicyGuard."""
+    from yani_engine.core.mcp_policy import ENGINE_ROOT
+    from yani_engine.core.sandbox import build_lsp_server_args, build_worktree_env
+
+    root = repo_root.resolve()
+    guard = policy_guard or McpPolicyGuard.from_repo(
+        ENGINE_ROOT,
+        evidence_dir=root / ".yani" / "evidence",
+    )
+    sessions: dict[str, Any] = {}
+
+    if guard.is_server_enabled("codegraph"):
+        cg_env = {
+            "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+            "CODEGRAPH_NO_DAEMON": "1",
+            "DO_NOT_TRACK": "1",
+        }
+        cg_cb = PersistentCircuitBreaker("codegraph", state_dir=str(root / ".yani"))
+        if not cg_cb.is_open():
+            try:
+                cg_bin = shutil.which("codegraph")
+                if cg_bin:
+                    cg_params = StdioServerParameters(
+                        command=cg_bin,
+                        args=["serve", "--mcp", "--no-telemetry"],
+                        env={**os.environ, **cg_env},
+                    )
+                else:
+                    cg_params = StdioServerParameters(
+                        command="npx",
+                        args=[
+                            "--no-install",
+                            "--package=@colbymchenry/codegraph@1.6.7",
+                            "codegraph",
+                            "serve",
+                            "--mcp",
+                            "--no-telemetry",
+                        ],
+                        env={**os.environ, **cg_env},
+                    )
+                cg_r, cg_w = await asyncio.wait_for(
+                    exit_stack.enter_async_context(stdio_client(cg_params)),
+                    timeout=10.0,
+                )
+                cg_sess = await exit_stack.enter_async_context(ClientSession(cg_r, cg_w))
+                await asyncio.wait_for(cg_sess.initialize(), timeout=10.0)
+                cg_tools = await asyncio.wait_for(cg_sess.list_tools(), timeout=10.0)
+                guard.verify_and_filter_tools("codegraph", cg_tools.tools, env=cg_env)
+                sessions["codegraph"] = cg_sess
+                cg_cb.record_success()
+            except Exception as exc:  # noqa: BLE001
+                print(f"Plane-B codegraph unavailable: {exc}", file=sys.stderr)
+                cg_cb.record_failure(reason=str(exc))
+
+    if guard.is_server_enabled("mcp_language_server"):
+        lsp_cb = PersistentCircuitBreaker("mcp_language_server", state_dir=str(root / ".yani"))
+        lsp_args = build_lsp_server_args(str(root))
+        if not lsp_cb.is_open() and shutil.which(lsp_args[0]):
+            try:
+                lsp_env = build_worktree_env(str(root))
+                lsp_params = StdioServerParameters(
+                    command=lsp_args[0],
+                    args=lsp_args[1:],
+                    env=lsp_env,
+                )
+                lsp_r, lsp_w = await asyncio.wait_for(
+                    exit_stack.enter_async_context(stdio_client(lsp_params)),
+                    timeout=15.0,
+                )
+                lsp_sess = await exit_stack.enter_async_context(ClientSession(lsp_r, lsp_w))
+                await asyncio.wait_for(lsp_sess.initialize(), timeout=15.0)
+                lsp_tools = await asyncio.wait_for(lsp_sess.list_tools(), timeout=15.0)
+                lsp_has_pin = any(
+                    k in guard._lockfile_hashes
+                    for k in ("root:mcp_language_server", "lsp:mcp_language_server", "mcp_language_server")
+                )
+                lsp_guard = (
+                    guard
+                    if lsp_has_pin
+                    else McpPolicyGuard(
+                        policies=guard._policies,
+                        lockfile_hashes=guard._lockfile_hashes,
+                        span_budgets_ms=guard._span_budgets_ms,
+                        evidence_dir=guard._evidence_dir,
+                        require_lockfile_pin=False,
+                    )
+                )
+                lsp_guard.verify_and_filter_tools(
+                    "mcp_language_server",
+                    lsp_tools.tools,
+                    env={},
+                    profile="lsp" if "lsp:mcp_language_server" in guard._lockfile_hashes else "root",
+                )
+                sessions["mcp_language_server"] = lsp_sess
+                lsp_cb.record_success()
+            except Exception as exc:  # noqa: BLE001
+                print(f"Plane-B mcp_language_server unavailable: {exc}", file=sys.stderr)
+                lsp_cb.record_failure(reason=str(exc))
+
+    return sessions
