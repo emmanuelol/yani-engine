@@ -1,9 +1,11 @@
 import os
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
+
 import pytest
 
-from yani_engine.core.mcp_manager import create_mcp_wrapper
 from yani_engine.core.config import config
+from yani_engine.core.mcp_manager import create_mcp_wrapper
+
 
 @pytest.mark.parametrize("raw_tool_name,expected_sanitized_name,input_properties,expected_annotations", [
     (

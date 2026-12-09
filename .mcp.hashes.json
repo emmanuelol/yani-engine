@@ -36,6 +36,13 @@
       "sha256": "1c24d7f6a5bd09b6416ebe0eea92d0ee4abc79c64335f949ba5de16811cfd8ad",
       "tool_count": 2
     },
+    "lsp:mcp_language_server": {
+      "env": {},
+      "profile": "lsp",
+      "server": "mcp_language_server",
+      "sha256": "45a1aede9720270150cacc3d4ca59fe98bfeb349993df17ecb92af71c4ed4fe9",
+      "tool_count": 6
+    },
     "root:codegraph": {
       "env": {
         "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
@@ -55,6 +62,6 @@
       "tool_count": 2
     }
   },
-  "mode": "stdio",
+  "mode": "fixtures",
   "schema_version": 1
 }

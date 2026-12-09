@@ -14,23 +14,22 @@ Dependency injection:
     budget_manager and mcp_sessions without exposing internal state.
 """
 
-import os
-import sys
-import shutil
 import asyncio
+import os
+import shutil
 import subprocess
+import sys
 from typing import TYPE_CHECKING
 
+from yani_engine.core.config import config
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
     ASTMemoryMapper,
     TaskRegistryState,
-    OrphanRecoveryScanner,
-    update_task_registry_row,
     flush_task_registry,
     split_markdown_cells,
+    update_task_registry_row,
 )
-from yani_engine.core.config import config
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
@@ -72,9 +71,9 @@ async def handle_status(orchestrator: "LLMOrchestrator", args: list) -> None:
     last_session_id, last_outcome, last_end = "None", "None", "None"
     if sess_start != -1:
         sess_lines = [
-            l.strip()
-            for l in content.splitlines()[sess_start + 1 : sess_end]
-            if l.startswith("|") and "---" not in l and "Session ID" not in l
+            line.strip()
+            for line in content.splitlines()[sess_start + 1 : sess_end]
+            if line.startswith("|") and "---" not in line and "Session ID" not in line
         ]
         if sess_lines:
             parts = split_markdown_cells(sess_lines[-1])
@@ -183,9 +182,9 @@ async def handle_status(orchestrator: "LLMOrchestrator", args: list) -> None:
     know_path = "knowledge"
     conf_start, conf_end = ASTMemoryMapper.locate_heading_block(content, "##", "Config")
     if conf_start != -1:
-        for l in content.splitlines()[conf_start:conf_end]:
-            if "- knowledge_path:" in l:
-                know_path = l.split(":", 1)[1].strip()
+        for line in content.splitlines()[conf_start:conf_end]:
+            if "- knowledge_path:" in line:
+                know_path = line.split(":", 1)[1].strip()
 
     if not os.path.exists(know_path):
         know_str = "Knowledge: no registry — /yani-engine:start creates it"
@@ -639,6 +638,7 @@ async def handle_pause(orchestrator: "LLMOrchestrator", args: list) -> None:
     import datetime
     import socket
     import uuid
+
     from yani_engine.core.journal import AsyncSessionJournal
 
     next_scope = ""
@@ -682,7 +682,7 @@ async def handle_pause(orchestrator: "LLMOrchestrator", args: list) -> None:
                 branch = r_b.stdout.strip() or None
             r_s = subprocess.run(["git", "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5)
             if r_s.returncode == 0:
-                dirty = [l[3:].strip() for l in r_s.stdout.splitlines() if len(l) > 3]
+                dirty = [line[3:].strip() for line in r_s.stdout.splitlines() if len(line) > 3]
         except Exception:
             pass
         return head, branch, dirty

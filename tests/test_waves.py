@@ -1,5 +1,7 @@
 import os
+
 import pytest
+
 from yani_engine.core.planner import WavePlanner
 
 
@@ -78,7 +80,8 @@ async def test_over_ceiling_wave_fails_closed_and_decomposes(tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_wave_executor_dispatches_mechanical_and_splits_over_ceiling(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import AsyncMock, patch
+
     from yani_engine.core.executor import WaveExecutor
     from yani_engine.core.orchestrator import LLMOrchestrator, WaveInputCeilingError
 

@@ -1,15 +1,18 @@
 import os
+
 os.environ['GEMINI_API_KEY'] = 'mock'
-import pytest
 import asyncio
 import os
 import shutil
 from unittest.mock import patch
 
-from yani_engine.core.state import TaskRegistryState
-from yani_engine.core.sandbox import execute_bash
+import pytest
+
 from yani_engine.core.orchestrator import LLMOrchestrator as YaniEngineCLI
 from yani_engine.core.review_ui import batch_diff_review
+from yani_engine.core.sandbox import execute_bash
+from yani_engine.core.state import TaskRegistryState
+
 
 @pytest.fixture(autouse=True)
 def setup_memory_md(tmp_path, monkeypatch):
@@ -51,7 +54,7 @@ async def test_suite_1_ledger_sync_lock():
     state = TaskRegistryState()
     
     async def sync_task(i):
-        await state._sync_to_markdown({f"T-1": {"status": f"completed-{i}"}})
+        await state._sync_to_markdown({"T-1": {"status": f"completed-{i}"}})
         
     async def bash_task(i):
         await execute_bash("echo 'ok'")
@@ -83,7 +86,7 @@ async def test_suite_2_orphan_recovery():
         with open(f".yani/rollbacks/T-1/file{i}.txt", "w") as f:
             f.write("old content")
 
-    cli = YaniEngineCLI()
+    YaniEngineCLI()
     
     with patch("subprocess.run"):
         with patch("rich.prompt.Prompt.ask", side_effect=["S", "file2.txt"]):

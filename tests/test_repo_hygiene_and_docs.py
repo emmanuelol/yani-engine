@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Repository hygiene, binary exclusion, and docs numbering/link tests."""
 
 from __future__ import annotations
@@ -86,3 +87,109 @@ def test_gateway_profile_and_architecture_docs_synced():
         assert token in arch_doc, f"Missing {token} in docs/05-architecture.md"
     for forbidden in ("Plane D", "Plane O", "Plane E"):
         assert forbidden not in arch_doc, f"Contradictory plane {forbidden} in docs/05-architecture.md"
+
+
+def test_readme_and_roadmap_document_phase5_and_four_planes():
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "Plane A",
+        "Plane B",
+        "Plane C",
+        "Plane T",
+        "GateStatus",
+        "skipped_missing_tool",
+        "skipped_policy",
+        "8000",
+        "48000",
+        "1200",
+        "yani-mcp",
+        "AuthzMiddleware",
+        "yani serve-mcp",
+        "yani_gated_execute",
+        "tools/list",
+        "on_request",
+        "tests-339%20passed",
+        "v1.0.1",
+        "SymbolRef",
+        "AST ∪ LSP",
+        "ast_degraded",
+        "degraded_ast_only",
+        "mcp-language-server",
+        "shutil.which",
+        "--no-install",
+        "is_open()",
+        "invoke_mcp_tool",
+        "mcp_wrapper",
+        "--check-pins",
+        "--check-hashes",
+        "--scan-poisoning",
+        ".mcp.hashes.json",
+        "profiles/*.mcp.json",
+        "McpPolicyGuard",
+        "_gate_core.py",
+        "gitleaks",
+        "semgrep",
+        "trivy",
+        "ast_grep_policy",
+        ".yani/evidence/",
+        "YANI_MCP_TOKEN",
+        "--transport unix",
+        "--socket ~/.yani/mcp.sock",
+        "--allow-workspace",
+        "--expose-gated-execute",
+        "mcp_server.py",
+        "ADR-004",
+        "Accepted Risks",
+    ):
+        assert token in readme, f"Missing '{token}' in README.md"
+
+    assert "203" not in readme, "Stale 203 test count still in README.md"
+    assert "Hard AST Limit" not in readme, "Stale AST-only claim still in README.md"
+
+    telemetry_text = (REPO_ROOT / "yani_engine" / "core" / "telemetry.py").read_text(encoding="utf-8")
+    expected_metrics = (
+        "yani_engine_llm_tokens_total",
+        "yani_engine_llm_latency_seconds",
+        "yani_engine_mcp_tool_duration_seconds",
+        "yani_engine_circuit_breaker_events_total",
+        "yani.consensus_disagreement_total",
+        "yani.tokens.input",
+        "yani.tokens.output",
+        "yani.tokens.cache_read",
+        "yani.tokens.cache_write",
+        "yani.tokens.schema_per_turn",
+        "yani.cache.hit_ratio",
+    )
+    for metric in expected_metrics:
+        assert metric in telemetry_text, f"Metric missing from telemetry.py: {metric}"
+        assert metric in readme, f"Metric missing from README.md: {metric}"
+
+    otel_match = re.search(r"## 📊 OpenTelemetry & Observability(.*?)(?=\n## |\Z)", readme, re.S)
+    assert otel_match is not None, "Missing OpenTelemetry section in README.md"
+    otel_metrics = re.findall(r"`(yani(?:_engine)?[._][\w.]+)`", otel_match.group(1))
+    assert otel_metrics, "No backticked metrics found in OpenTelemetry section"
+    assert all(m in telemetry_text for m in otel_metrics), [m for m in otel_metrics if m not in telemetry_text]
+
+    roadmap = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+    assert "61 / 61" in roadmap
+    assert "Phases 0–5" in roadmap or "Phases 0-5" in roadmap
+
+    sota_plan = (REPO_ROOT / "docs" / "plans" / "SOTA-EXECUTION-PLAN-v2.1.md").read_text(encoding="utf-8")
+    assert "`61 / 61`" in sota_plan
+    assert "T36–T40" in sota_plan
+    assert "--scan-poisoning" in sota_plan
+    for token in ("T47", "T48", "T49", "T50", "T51", "T60", "Accepted Risks", "estimate_tokens", "TOCTOU", "ephemeral"):
+        assert token in sota_plan, f"Missing '{token}' in SOTA-EXECUTION-PLAN-v2.1.md"
+    for tid in range(32, 62):
+        assert f"- [ ] Task {tid}" not in sota_plan
+
+    uv_lock = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
+    assert 'name = "fastmcp"' in uv_lock
+    assert 'version = "3.4.2"' in uv_lock
+    assert 'name = "ast-grep-py"' in uv_lock
+
+    import tomllib
+
+    py_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert py_ver != "1.0.0"
+

@@ -1,4 +1,3 @@
-import pytest
 
 def test_asyncio_deadlocks():
     """Verify that state mutations in state.py use the appropriate mutex/lock."""

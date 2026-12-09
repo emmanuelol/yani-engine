@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DIFF_AUDIT = REPO_ROOT / "skills" / "yani-skill" / "scripts" / "diff_audit.py"
 
@@ -338,3 +340,47 @@ def test_engine_and_lite_plane_c_gate_structural_parity_and_exit_2(tmp_path):
     assert engine_json["blocking"] == lite_json["blocking"] is True
     assert [g["gate"] for g in engine_json["gates"]] == [g["gate"] for g in lite_json["gates"]]
     assert [g["status"] for g in engine_json["gates"]] == [g["status"] for g in lite_json["gates"]]
+
+
+@pytest.mark.plane_c_toolchain
+def test_gitleaks_dir_exclude_and_redact_yani_evidence_and_allowlist_config(tmp_path):
+    from yani_engine.core import _gate_core as gc
+
+    gitleaks_toml = (REPO_ROOT / ".gitleaks.toml").read_text(encoding="utf-8")
+    assert r"(^|/)\.yani" in gitleaks_toml
+    assert r"(^|/)\.git" in gitleaks_toml
+
+    _init_git_repo(tmp_path, branch="dev")
+    (tmp_path / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    fake_secret = "AIza" + "SyDummySecretValueForTesting1234567"
+
+    for hidden_rel in (".yani/shadow_1/dup_leak.py", ".yani/evidence/prior.json"):
+        hp = tmp_path / hidden_rel
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_text(f'TOKEN = "{fake_secret}"\n', encoding="utf-8")
+
+    # Even with fake secrets inside .yani/shadow_1 and .yani/evidence, dir mode must pass and omit .yani from evidence
+    res_clean = gc.run_gitleaks(tmp_path, mode="dir", evidence_dir=tmp_path / ".yani" / "evidence")
+    # Host CI lacks Plane-C binaries; authoritative live gitleaks verification runs in Dockerfile.test.
+    if gc.shutil.which("gitleaks") is not None:
+        assert res_clean.status == "passed"
+        assert res_clean.blocking is False
+        assert res_clean.finding_count == 0
+        assert res_clean.artifact_ref is not None
+        ev_text_clean = Path(res_clean.artifact_ref).read_text(encoding="utf-8")
+        assert ".yani" not in ev_text_clean
+        assert fake_secret not in ev_text_clean
+
+        # With a real secret outside .yani plus .yani secret, offloaded evidence excludes .yani paths and redacts secret
+        (tmp_path / "leak.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
+        res_leak = gc.run_gitleaks(tmp_path, mode="dir", evidence_dir=tmp_path / ".yani" / "evidence")
+        assert res_leak.status == "failed"
+        assert res_leak.blocking is True
+        assert res_leak.finding_count >= 1
+        assert all(not str(f.get("File", "")).startswith(".yani") for f in res_leak.findings)
+        assert res_leak.artifact_ref is not None
+        ev_text_leak = Path(res_leak.artifact_ref).read_text(encoding="utf-8")
+        assert ".yani" not in ev_text_leak
+        assert fake_secret not in ev_text_leak
+    else:
+        assert res_clean.status == "skipped_missing_tool"

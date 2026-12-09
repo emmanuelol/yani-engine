@@ -313,6 +313,7 @@ async def test_archiver_preserves_interrupted_sessions_and_referenced_blobs(tmp_
 @pytest.mark.asyncio
 async def test_resume_handler_fails_closed_on_journal_io_error_and_rejects_positional_force(tmp_path):
     from unittest.mock import AsyncMock, MagicMock, patch
+
     from yani_engine.commands.resume_handler import handle_resume
     from yani_engine.core.state import _invalidate_task_cache
 

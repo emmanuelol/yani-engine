@@ -1,16 +1,16 @@
-import pytest
 import os
-import asyncio
+
+import pytest
+
 from yani_engine.core.state import (
-    split_markdown_cells,
-    format_markdown_cell,
-    format_markdown_row,
-    MarkdownTable,
     ASTMemoryMapper,
+    MarkdownTable,
     TaskRegistryState,
-    update_task_registry_row,
     flush_task_registry,
+    format_markdown_row,
     register_task_batch,
+    split_markdown_cells,
+    update_task_registry_row,
 )
 
 
@@ -85,9 +85,9 @@ This is a trailing paragraph inside Change Log that previously broke appending.
 
         # The new row must be placed directly after the first table row, NOT below the trailing paragraph
         lines = updated.splitlines()
-        row_1_idx = next(i for i, l in enumerate(lines) if "T-001" in l)
-        row_2_idx = next(i for i, l in enumerate(lines) if "T-002" in l)
-        paragraph_idx = next(i for i, l in enumerate(lines) if "This is a trailing paragraph" in l)
+        row_1_idx = next(i for i, line in enumerate(lines) if "T-001" in line)
+        row_2_idx = next(i for i, line in enumerate(lines) if "T-002" in line)
+        paragraph_idx = next(i for i, line in enumerate(lines) if "This is a trailing paragraph" in line)
 
         assert row_2_idx == row_1_idx + 1
         assert paragraph_idx > row_2_idx
@@ -225,7 +225,7 @@ async def test_append_session_log_row_schema_alignment(tmp_path):
         with open("memory.md", "r", encoding="utf-8") as f:
             updated = f.read()
 
-        lines = [l.strip() for l in updated.splitlines() if l.strip().startswith("|") and "---" not in l and "Session ID" not in l]
+        lines = [line.strip() for line in updated.splitlines() if line.strip().startswith("|") and "---" not in line and "Session ID" not in line]
         assert len(lines) == 1
         cells = split_markdown_cells(lines[0])
         assert len(cells) == 5
@@ -239,6 +239,7 @@ async def test_append_session_log_row_schema_alignment(tmp_path):
 @pytest.mark.asyncio
 async def test_handlers_status_archive_index_lookup(tmp_path, capsys):
     from unittest.mock import MagicMock
+
     from yani_engine.commands.handlers import handle_status
 
     original_cwd = os.getcwd()

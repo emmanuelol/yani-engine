@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -64,6 +63,7 @@ async def test_pause_command_and_cli_choices(tmp_path):
 @pytest.mark.asyncio
 async def test_agent_loop_and_task_executor_emit_journal_events(tmp_path):
     from google.genai.types import Part
+
     from yani_engine.core.llm_provider import AbstractLLMProvider
     from yani_engine.core.orchestrator import LLMOrchestrator
     from yani_engine.core.task_executor import TaskExecutor
@@ -220,6 +220,7 @@ def test_cli_help_includes_pause():
 @pytest.mark.asyncio
 async def test_parallel_task_executors_isolate_sessions_and_signal_shutdown_reason(tmp_path):
     import asyncio
+
     from yani_engine.core.llm_provider import AbstractLLMProvider
     from yani_engine.core.orchestrator import LLMOrchestrator
     from yani_engine.core.task_executor import TaskExecutor
@@ -324,6 +325,7 @@ def test_env_example_includes_journal_and_max_tokens():
 async def test_orchestrator_double_signal_and_cancelled_error_cleanup(tmp_path):
     import asyncio
     import signal
+
     from yani_engine.core.orchestrator import LLMOrchestrator
 
     orig = os.getcwd()
@@ -388,6 +390,7 @@ async def test_orchestrator_double_signal_and_cancelled_error_cleanup(tmp_path):
 @pytest.mark.asyncio
 async def test_backoff_emits_heartbeat_journal_event(tmp_path):
     from types import SimpleNamespace
+
     from yani_engine.core.agent_loop import AgentRunner
     from yani_engine.core.journal import AsyncSessionJournal
 
@@ -427,6 +430,7 @@ async def test_backoff_emits_heartbeat_journal_event(tmp_path):
 @pytest.mark.asyncio
 async def test_telemetry_bind_journal_session_does_not_duplicate_domain_events(tmp_path):
     from types import SimpleNamespace
+
     from yani_engine.core.agent_loop import AgentRunner
     from yani_engine.core.journal import AsyncSessionJournal
     from yani_engine.core.telemetry import bind_journal_session, get_logger

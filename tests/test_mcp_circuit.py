@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import asyncio
-import subprocess
 import time
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -69,15 +68,12 @@ def test_persistent_circuit_breaker_lifecycle(tmp_path):
 @pytest.mark.asyncio
 async def test_connect_mcp_subprocess_timeout(tmp_path):
     orchestrator = LLMOrchestrator()
+    orchestrator.repo_root = tmp_path
     orchestrator.gemini_tools = []
     orchestrator.mcp_sessions = {}
     orchestrator.mcp_locks = {}
 
-    with patch("os.path.exists", return_value=False), \
-         patch("os.makedirs"), \
-         patch("asyncio.to_thread", side_effect=subprocess.TimeoutExpired(cmd="npx", timeout=15.0)), \
-         patch("yani_engine.core.mcp_manager.stdio_client", side_effect=mock_stdio_cm), \
-         patch("yani_engine.core.mcp_manager.ClientSession", side_effect=lambda *a, **k: MockSession()), \
+    with patch("yani_engine.core.mcp_manager.stdio_client", side_effect=OSError("spawn failed")), \
          patch("yani_engine.core.mcp_manager.PersistentCircuitBreaker") as mock_cb_cls:
 
         mock_cb = MagicMock()
@@ -158,33 +154,85 @@ def test_persistent_circuit_breaker_atomic_write(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_connect_mcp_codegraph_empty_dir_triggers_init(tmp_path):
+async def test_connect_mcp_respects_lsp_enabled_policy(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from yani_engine.core.mcp_policy import McpPolicyGuard, McpServerPolicy
+
+    repo_root = Path(__file__).resolve().parent.parent
+    base_guard = McpPolicyGuard.from_repo(repo_root, evidence_dir=tmp_path / ".yani" / "evidence")
+    policies_lsp_off = dict(base_guard._policies)
+    lsp_pol = policies_lsp_off["mcp_language_server"]
+    policies_lsp_off["mcp_language_server"] = McpServerPolicy(
+        server=lsp_pol.server,
+        fail_mode=lsp_pol.fail_mode,
+        span_budget_class=lsp_pol.span_budget_class,
+        max_output_chars=lsp_pol.max_output_chars,
+        allowed_tools=lsp_pol.allowed_tools,
+        blocked_tools=lsp_pol.blocked_tools,
+        enabled=False,
+    )
+    guard_off = McpPolicyGuard(
+        policies=policies_lsp_off,
+        lockfile_hashes=base_guard._lockfile_hashes,
+        evidence_dir=tmp_path / ".yani" / "evidence",
+    )
+
+    fixtures = _load_recorded_fixtures()
+
+    class _FakeSess:
+        def __init__(self, tools):
+            self._tools = tools
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self):
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name=t["name"],
+                        description=t.get("description", ""),
+                        inputSchema=t.get("inputSchema", {}),
+                    )
+                    for t in self._tools
+                ]
+            )
+
+    seen_cmds = []
+
+    @asynccontextmanager
+    async def _cap_stdio(params):
+        seen_cmds.append(" ".join([params.command, *(params.args or [])]))
+        yield (MagicMock(), MagicMock())
+
+    def _sess(*_a, **_kw):
+        return _FakeSess(fixtures["codegraph"] if "codegraph" in seen_cmds[-1] else fixtures["context7"])
+
     orchestrator = LLMOrchestrator()
+    orchestrator.repo_root = tmp_path
     orchestrator.gemini_tools = []
     orchestrator.mcp_sessions = {}
     orchestrator.mcp_locks = {}
 
-    def exists_side_effect(path):
-        if path == ".codegraph/codegraph.json":
-            return False
-        return path == ".codegraph"
+    async with orchestrator.exit_stack:
+        with (
+            patch("yani_engine.core.mcp_manager.shutil.which", side_effect=lambda name: f"/usr/local/bin/{name}"),
+            patch("yani_engine.core.mcp_manager.stdio_client", side_effect=_cap_stdio),
+            patch("yani_engine.core.mcp_manager.ClientSession", side_effect=_sess),
+        ):
+            await connect_mcp(orchestrator, policy_guard=guard_off)
 
-    with patch("os.path.exists", side_effect=exists_side_effect), \
-         patch("os.makedirs"), \
-         patch("asyncio.to_thread") as mock_to_thread, \
-         patch("yani_engine.core.mcp_manager.stdio_client", side_effect=mock_stdio_cm), \
-         patch("yani_engine.core.mcp_manager.ClientSession", side_effect=lambda *a, **k: MockSession()), \
-         patch("yani_engine.core.mcp_manager.PersistentCircuitBreaker") as mock_cb_cls:
-
-        mock_to_thread.side_effect = subprocess.TimeoutExpired(cmd="npx", timeout=15.0)
-        mock_cb = MagicMock()
-        mock_cb.is_open.return_value = False
-        mock_cb_cls.return_value = mock_cb
-
-        await connect_mcp(orchestrator)
-
-        # Must have triggered npx codegraph init even though .codegraph exists
-        mock_to_thread.assert_called_once()
+    assert "mcp_language_server" not in orchestrator.mcp_sessions
+    assert "codegraph" in orchestrator.mcp_sessions
+    assert "context7" in orchestrator.mcp_sessions
 
 
 def _load_recorded_fixtures():
@@ -294,15 +342,12 @@ def test_policy_guard_hard_blocks_lsp_write_primitives():
     from yani_engine.core.mcp_policy import McpPolicyGuard
 
     repo_root = Path(__file__).resolve().parent.parent
-    base_guard = McpPolicyGuard.from_repo(repo_root)
-    guard = McpPolicyGuard(
-        policies=base_guard._policies,
-        lockfile_hashes=base_guard._lockfile_hashes,
-        require_lockfile_pin=False,
-    )
+    guard = McpPolicyGuard.from_repo(repo_root)
     fixtures = _load_recorded_fixtures()
 
-    lsp_filtered = guard.verify_and_filter_tools("mcp_language_server", fixtures["mcp_language_server"])
+    lsp_filtered = guard.verify_and_filter_tools(
+        "mcp_language_server", fixtures["mcp_language_server"], profile="lsp"
+    )
     assert [t["name"] for t in lsp_filtered] == ["definition", "diagnostics", "hover", "references"]
 
     for blocked in ("edit_file", "rename_symbol"):
@@ -447,8 +492,33 @@ async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tm
         for t in fixtures["context7"]
     ]
 
+    lsp_tools_objs = [
+        SimpleNamespace(
+            name=t["name"],
+            description=t["description"],
+            inputSchema=t["inputSchema"],
+        )
+        for t in fixtures["mcp_language_server"]
+    ]
+    tools_map = {
+        "codegraph": cg_tools_objs,
+        "mcp_language_server": lsp_tools_objs,
+        "context7": c7_tools_objs,
+    }
     captured_handlers = {}
     handler_returned = asyncio.Event()
+    last_server_key = []
+
+    @asynccontextmanager
+    async def _cap_stdio_cm(params):
+        cmd_str = " ".join([params.command, *(params.args or [])])
+        if "codegraph" in cmd_str:
+            last_server_key.append("codegraph")
+        elif "mcp-language-server" in cmd_str:
+            last_server_key.append("mcp_language_server")
+        else:
+            last_server_key.append("context7")
+        yield (MagicMock(), MagicMock())
 
     class _PoisonableSession:
         def __init__(self, initial_tools, server_key):
@@ -481,9 +551,8 @@ async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tm
     sessions_by_key = {}
 
     def _client_session_factory(read_stream, write_stream, message_handler=None):
-        key = "codegraph" if "codegraph" not in sessions_by_key else "context7"
-        initial = cg_tools_objs if key == "codegraph" else c7_tools_objs
-        sess = _PoisonableSession(initial, key)
+        key = last_server_key[-1]
+        sess = _PoisonableSession(tools_map[key], key)
         sessions_by_key[key] = sess
         if message_handler is not None:
             captured_handlers[key] = message_handler
@@ -491,10 +560,14 @@ async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tm
 
     cb_map = {
         "codegraph": PersistentCircuitBreaker("codegraph", threshold=1, state_dir=str(tmp_path)),
+        "mcp_language_server": PersistentCircuitBreaker(
+            "mcp_language_server", threshold=1, state_dir=str(tmp_path)
+        ),
         "context7": PersistentCircuitBreaker("context7", threshold=1, state_dir=str(tmp_path)),
     }
 
     orchestrator = LLMOrchestrator()
+    orchestrator.repo_root = tmp_path
     orchestrator.exit_stack = AsyncExitStack()
     orchestrator.gemini_tools = []
     orchestrator.mcp_sessions = {}
@@ -502,8 +575,7 @@ async def test_connect_mcp_list_changed_non_blocking_revokes_poisoned_session(tm
 
     async with orchestrator.exit_stack:
         with (
-            patch("os.path.exists", return_value=True),
-            patch("yani_engine.core.mcp_manager.stdio_client", side_effect=mock_stdio_cm),
+            patch("yani_engine.core.mcp_manager.stdio_client", side_effect=_cap_stdio_cm),
             patch(
                 "yani_engine.core.mcp_manager.ClientSession",
                 side_effect=_client_session_factory,
@@ -620,5 +692,321 @@ def test_composable_profiles_pinned_and_hardened():
     data_srv = json.loads((repo_root / "profiles" / "data.mcp.json").read_text(encoding="utf-8"))["mcpServers"]["postgres"]
     assert "--readonly" in data_srv["args"]
 
+
+@pytest.mark.asyncio
+async def test_engine_connector_uses_pinned_argv_and_connects_lsp_and_context7(tmp_path):
+    from contextlib import AsyncExitStack
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    repo_root = Path(__file__).resolve().parent.parent
+    guard = McpPolicyGuard.from_repo(repo_root, evidence_dir=tmp_path / ".yani" / "evidence")
+    fixtures = _load_recorded_fixtures()
+
+    cg_env = {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1",
+    }
+    captured_params = []
+
+    class _FakeSess:
+        def __init__(self, tools):
+            self._tools = tools
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self):
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name=t["name"],
+                        description=t.get("description", ""),
+                        inputSchema=t.get("inputSchema", {}),
+                    )
+                    for t in self._tools
+                ]
+            )
+
+    @asynccontextmanager
+    async def _capture_stdio(params):
+        captured_params.append(params)
+        yield (MagicMock(), MagicMock())
+
+    def _sess_factory(*_a, **_kw):
+        last_cmd = " ".join([captured_params[-1].command, *(captured_params[-1].args or [])])
+        if "codegraph" in last_cmd:
+            return _FakeSess(fixtures["codegraph"])
+        if "mcp-language-server" in last_cmd:
+            return _FakeSess(fixtures["mcp_language_server"])
+        return _FakeSess(fixtures["context7"])
+
+    # Case A: binaries on PATH -> direct bin + connects codegraph, mcp_language_server, context7
+    orch = LLMOrchestrator()
+    orch.repo_root = tmp_path
+    orch.exit_stack = AsyncExitStack()
+    orch.gemini_tools = []
+    orch.mcp_sessions = {}
+    orch.mcp_locks = {}
+
+    async with orch.exit_stack:
+        with (
+            patch("yani_engine.core.mcp_manager.shutil.which", side_effect=lambda name: f"/usr/local/bin/{name}"),
+            patch("yani_engine.core.mcp_manager.stdio_client", side_effect=_capture_stdio),
+            patch("yani_engine.core.mcp_manager.ClientSession", side_effect=_sess_factory),
+        ):
+            await connect_mcp(orch, policy_guard=guard)
+
+    assert {"codegraph", "mcp_language_server", "context7"} <= set(orch.mcp_sessions.keys())
+    wrapped_names = {t.__name__ for t in orch.gemini_tools}
+    assert "mcp_language_server_diagnostics" in wrapped_names
+    assert "mcp_language_server_edit_file" not in wrapped_names
+    assert "mcp_language_server_rename_symbol" not in wrapped_names
+    for p in captured_params:
+        full_argv = [p.command, *(p.args or [])]
+        assert "--yes" not in full_argv and "-y" not in full_argv
+
+    # Case B: codegraph & context7 absent from PATH -> fallback uses npx --no-install @<semver>
+    captured_params.clear()
+    orch_npx = LLMOrchestrator()
+    orch_npx.repo_root = tmp_path
+    orch_npx.exit_stack = AsyncExitStack()
+    orch_npx.gemini_tools = []
+    orch_npx.mcp_sessions = {}
+    orch_npx.mcp_locks = {}
+
+    async with orch_npx.exit_stack:
+        with (
+            patch("yani_engine.core.mcp_manager.shutil.which", return_value=None),
+            patch("yani_engine.core.mcp_manager.stdio_client", side_effect=_capture_stdio),
+            patch("yani_engine.core.mcp_manager.ClientSession", side_effect=_sess_factory),
+        ):
+            await connect_mcp(orch_npx, policy_guard=guard)
+
+    cmds_joined = [" ".join([p.command, *(p.args or [])]) for p in captured_params]
+    assert any("--no-install --package=@colbymchenry/codegraph@1.6.7" in c for c in cmds_joined)
+    assert any("--no-install --package=@upstash/context7-mcp@4.9.7" in c for c in cmds_joined)
+    assert all("--yes" not in c for c in cmds_joined)
+    assert cg_env["CODEGRAPH_NO_DAEMON"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_per_call_breaker_and_timeout_semantics_parity(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from yani_engine.core.mcp_manager import create_mcp_wrapper, invoke_mcp_tool
+    from yani_engine.core.mcp_policy import McpPolicyGuard, RuntimeSchemaPinError
+
+    repo_root = Path(__file__).resolve().parent.parent
+    guard = McpPolicyGuard.from_repo(repo_root, evidence_dir=tmp_path / ".yani" / "evidence")
+
+    # 1. Trip fail_closed (codegraph) & fail_open (context7) breakers beforehand (default threshold=2)
+    cg_cb = PersistentCircuitBreaker("codegraph", state_dir=str(tmp_path / ".yani"))
+    cg_cb.record_failure(reason="tripped-1")
+    cg_cb.record_failure(reason="tripped-2")
+    c7_cb = PersistentCircuitBreaker("context7", state_dir=str(tmp_path / ".yani"))
+    c7_cb.record_failure(reason="tripped-1")
+    c7_cb.record_failure(reason="tripped-2")
+
+    never_called_session = MagicMock()
+    never_called_session.call_tool = AsyncMock(side_effect=AssertionError("must not dispatch when breaker open"))
+
+    with pytest.raises(RuntimeSchemaPinError):
+        await invoke_mcp_tool("codegraph", "codegraph_status", {}, never_called_session, guard)
+
+    env_c7 = await invoke_mcp_tool("context7", "resolve-library-id", {"libraryName": "x"}, never_called_session, guard)
+    assert env_c7.status == "unavailable"
+
+    tool_cg = SimpleNamespace(
+        name="codegraph_status",
+        description="status",
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    )
+    tool_c7 = SimpleNamespace(
+        name="resolve-library-id",
+        description="resolve",
+        inputSchema={"type": "object", "properties": {}, "required": []},
+    )
+    sessions = {"codegraph": never_called_session, "context7": never_called_session}
+    locks = {}
+    cfg = SimpleNamespace(max_parallel_tasks=2)
+    wrap_cg = create_mcp_wrapper("codegraph", tool_cg, sessions, locks, cfg, policy_guard=guard)
+    wrap_c7 = create_mcp_wrapper("context7", tool_c7, sessions, locks, cfg, policy_guard=guard)
+
+    with pytest.raises(RuntimeSchemaPinError):
+        await wrap_cg()
+    assert "Unavailable" in await wrap_c7()
+
+    # 2. fail_closed TimeoutError raises consistently in BOTH invoke_mcp_tool and mcp_wrapper
+    guard_to = McpPolicyGuard(
+        policies=guard._policies,
+        lockfile_hashes=guard._lockfile_hashes,
+        span_budgets_ms={"query": 20},
+        evidence_dir=tmp_path / "to_ev" / "evidence",
+    )
+
+    async def _hang(*_a, **_kw):
+        await asyncio.sleep(0.2)
+        return SimpleNamespace(content=[])
+
+    hang_sess = MagicMock()
+    hang_sess.call_tool = AsyncMock(side_effect=_hang)
+    wrap_cg_to = create_mcp_wrapper(
+        "codegraph",
+        tool_cg,
+        {"codegraph": hang_sess},
+        {},
+        cfg,
+        policy_guard=guard_to,
+    )
+    with pytest.raises(TimeoutError):
+        await wrap_cg_to()
+    with pytest.raises(TimeoutError):
+        await invoke_mcp_tool("codegraph", "codegraph_status", {}, hang_sess, guard_to)
+    # 2 failures reached default threshold=2 -> subsequent call short-circuits cleanly
+    with pytest.raises(RuntimeSchemaPinError):
+        await wrap_cg_to()
+
+
+@pytest.mark.asyncio
+async def test_lsp_pin_and_profile_pin_isolation_fail_closed(tmp_path):
+    import json
+    from contextlib import AsyncExitStack
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from yani_engine.core.mcp_manager import connect_plane_b_sessions
+    from yani_engine.core.mcp_policy import (
+        McpPolicyGuard,
+        RuntimeSchemaPinError,
+        compute_tool_schema_hash,
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    lockfile = json.loads((repo_root / ".mcp.hashes.json").read_text(encoding="utf-8"))
+    assert "lsp:mcp_language_server" in lockfile["hashes"]
+
+    fixtures = _load_recorded_fixtures()
+    lsp_sha = compute_tool_schema_hash(fixtures["mcp_language_server"], {})
+
+    # Bare server hash or wrong profile hash must NOT satisfy profile="lsp" (T40)
+    guard_wrong_profile = McpPolicyGuard(
+        policies=McpPolicyGuard.from_repo(repo_root)._policies,
+        lockfile_hashes={"mcp_language_server": lsp_sha, "root:mcp_language_server": lsp_sha},
+        require_lockfile_pin=True,
+    )
+    with pytest.raises(RuntimeSchemaPinError):
+        guard_wrong_profile.verify_and_filter_tools(
+            "mcp_language_server",
+            fixtures["mcp_language_server"],
+            env={},
+            profile="lsp",
+        )
+
+    # connect_plane_b_sessions with missing LSP lockfile pin must fail closed (T39)
+    guard_no_pin = McpPolicyGuard(
+        policies=McpPolicyGuard.from_repo(repo_root)._policies,
+        lockfile_hashes={},
+        evidence_dir=tmp_path / ".yani" / "evidence",
+        require_lockfile_pin=True,
+    )
+
+    class _FakeLspSess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self):
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name=t["name"],
+                        description=t.get("description", ""),
+                        inputSchema=t.get("inputSchema", {}),
+                    )
+                    for t in fixtures["mcp_language_server"]
+                ]
+            )
+
+    @asynccontextmanager
+    async def _fake_stdio(*_a, **_kw):
+        yield (MagicMock(), MagicMock())
+
+    async with AsyncExitStack() as stack:
+        with (
+            patch("yani_engine.core.mcp_manager.shutil.which", return_value="/usr/local/bin/mcp-language-server"),
+            patch("yani_engine.core.mcp_manager.stdio_client", side_effect=_fake_stdio),
+            patch("yani_engine.core.mcp_manager.ClientSession", return_value=_FakeLspSess()),
+        ):
+            sessions = await connect_plane_b_sessions(stack, tmp_path, policy_guard=guard_no_pin)
+
+    assert "mcp_language_server" not in sessions
+
+
+def test_bound_output_submarker_limits_emit_safe_fallback_without_slicing_artifact_ref(tmp_path):
+    """T51: bound_output never slices TRUNCATED marker or artifact_ref when limit < len(marker)."""
+    import json
+
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    guard = McpPolicyGuard.from_repo(tmp_path)
+    ev_dir = tmp_path / ".yani" / "evidence"
+    payload = "A" * 500
+    probe = guard.bound_output(
+        "codegraph",
+        "codegraph_explore",
+        payload,
+        max_output_chars=len(payload) - 1,
+        evidence_dir=ev_dir,
+    )
+    assert probe.artifact_ref is not None
+    marker = f"\n...[TRUNCATED: {probe.artifact_ref}]...\n"
+    assert len(marker) > 25
+
+    for limit in (0, 1, 2, 10, len(marker) - 1):
+        env = guard.bound_output(
+            "codegraph",
+            "codegraph_explore",
+            payload,
+            max_output_chars=limit,
+            evidence_dir=ev_dir,
+        )
+        assert env.truncated is True
+        assert env.total_chars == len(payload)
+        assert env.artifact_ref == probe.artifact_ref
+        assert env.emitted_chars == len(env.content) <= limit
+        assert "TRUNCATED" not in env.content
+        assert str(ev_dir) not in env.content
+        assert "evidence" not in env.content
+        if limit < 2:
+            assert env.content == ""
+        else:
+            parsed = json.loads(env.content)
+            assert isinstance(parsed, dict)
+
+    exact = guard.bound_output(
+        "codegraph",
+        "codegraph_explore",
+        payload,
+        max_output_chars=len(marker),
+        evidence_dir=ev_dir,
+    )
+    assert exact.emitted_chars == len(exact.content) == len(marker)
+    assert probe.artifact_ref in exact.content
 
 

@@ -28,21 +28,20 @@ Concurrency contract:
 
 import asyncio
 import glob
-import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from yani_engine.core.config import config
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
+from yani_engine.core.review_ui import batch_diff_review
 from yani_engine.core.state import (
     ASTMemoryMapper,
-    TaskRegistryState,
     OrphanRecoveryScanner,
-    update_task_registry_row,
+    TaskRegistryState,
     flush_task_registry,
+    update_task_registry_row,
 )
-from yani_engine.core.review_ui import batch_diff_review
-from yani_engine.core.config import config
 from yani_engine.core.types import BudgetExhaustedException
 
 if TYPE_CHECKING:
@@ -316,14 +315,14 @@ class WaveExecutor:
         Dispatches all tasks in a single wave through a bounded worker pool.
         Raises BudgetExhaustedException if budget is hit mid-wave.
         """
+        from rich.console import Console
         from rich.progress import (
+            BarColumn,
             Progress,
             SpinnerColumn,
-            TextColumn,
-            BarColumn,
             TaskProgressColumn,
+            TextColumn,
         )
-        from rich.console import Console
 
         with Progress(
             SpinnerColumn(),
