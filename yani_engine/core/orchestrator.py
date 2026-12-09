@@ -327,7 +327,7 @@ class LLMOrchestrator:
             command = "execute"
 
         # Skip MCP initialization for commands that do not need structural code analysis or semantic search
-        if command not in ("status", "rollback", "report", "pause"):
+        if command not in ("status", "rollback", "report", "pause", "serve-mcp"):
             from yani_engine.core.mcp_manager import connect_mcp
             await connect_mcp(self)
 
@@ -360,6 +360,9 @@ class LLMOrchestrator:
                 elif command == "start":
                     from yani_engine.commands.llm_handlers import handle_start
                     await handle_start(self, args)
+                elif command == "serve-mcp":
+                    from yani_engine.mcp_server import run_mcp_server_async
+                    await run_mcp_server_async(config.build_fastmcp_config())
                 else:
                     print(f"Error: Unknown command '{command}'")
 
@@ -414,7 +417,7 @@ class LLMOrchestrator:
             bind_journal_session(None, None)
 
             await _teardown_warm_sandbox()
-            if command not in ["status", "report"]:
+            if command not in ["status", "report", "serve-mcp"]:
                 await archive_stale_sessions()
 
             if hasattr(self, "providers"):
