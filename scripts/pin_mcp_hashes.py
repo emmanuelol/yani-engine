@@ -25,6 +25,7 @@ HOST_CONFIGS: dict[str, Path] = {
     "root": REPO_ROOT / ".mcp.json",
     "claude-plugin": REPO_ROOT / "claude-plugin" / ".mcp.json",
     "gemini-extension": REPO_ROOT / "gemini-extension.json",
+    "lsp": REPO_ROOT / "profiles" / "lsp.mcp.json",
 }
 
 REMOTE_TYPES = {"http", "sse", "streamable_http", "streamable-http"}
@@ -72,7 +73,7 @@ async def _snapshot_stdio_server(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         env[str(k)] = str(v)
 
     raw_cmd = str(cfg["command"])
-    raw_args = [str(a) for a in (cfg.get("args") or [])]
+    raw_args = [str(a).replace("${WORKTREE_PATH}", str(REPO_ROOT)) for a in (cfg.get("args") or [])]
     cmd, args = _resolve_local_command(raw_cmd, raw_args)
 
     params = StdioServerParameters(
