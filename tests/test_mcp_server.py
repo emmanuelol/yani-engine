@@ -1049,3 +1049,85 @@ async def test_real_wave_planner_consensus_and_diagnostics_sweep_evidence(tmp_pa
     assert list((ws / ".yani" / "evidence").iterdir())
     assert not (launch_cwd / ".yani" / "evidence").exists()
     assert "return x + 1" in (ws / "app.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_authz_per_session_quota_isolation_under_shared_bearer(tmp_path: Path):
+    import httpx
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    from yani_engine.core.mcp_authz import resolve_quota_client_id
+    from yani_engine.mcp_server import FastMcpServerConfig, run_mcp_server_async
+
+    ws = tmp_path / "ws"
+    _init_git_workspace(ws)
+    sock_path = tmp_path / ".yani" / "quota.sock"
+
+    # Unit check on quota key derivation (session_id scoped vs stdio token-hash fallback)
+    k1 = resolve_quota_client_id("shared-tok", session_id="sess-1")
+    k2 = resolve_quota_client_id("shared-tok", session_id="sess-2")
+    k_stdio = resolve_quota_client_id("shared-tok")
+    assert k1 != k2
+    assert k1 != k_stdio
+
+    cfg = FastMcpServerConfig(
+        transport="unix",
+        socket_path=str(sock_path),
+        workspace_allowlist=(str(ws),),
+        bearer_token="shared-tok",
+        rpm_limit=2,
+        hourly_token_limit=250_000,
+    )
+
+    def _client_factory(sess_id: str | None = None):
+        def _build(**kw):
+            headers = dict(kw.get("headers") or {})
+            headers["Authorization"] = "Bearer shared-tok"
+            if sess_id is not None:
+                headers["mcp-session-id"] = sess_id
+            return httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(sock_path)),
+                headers=headers,
+                timeout=5.0,
+            )
+
+        return _build
+
+    with patch(
+        "yani_engine.mcp_server.connect_plane_b_sessions",
+        new_callable=AsyncMock,
+        return_value={},
+    ):
+        srv_task = asyncio.create_task(run_mcp_server_async(cfg, repo_root=ws))
+        try:
+            for _ in range(50):
+                if sock_path.exists():
+                    break
+                await asyncio.sleep(0.05)
+            assert sock_path.exists()
+
+            async with Client(
+                StreamableHttpTransport(
+                    "http://localhost/mcp",
+                    headers={"Authorization": "Bearer shared-tok"},
+                    httpx_client_factory=_client_factory(),
+                )
+            ) as client_a:
+                await client_a.call_tool("yani_journal_status", {"workspace": str(ws)})
+                await client_a.call_tool("yani_journal_status", {"workspace": str(ws)})
+                with pytest.raises(ToolError, match="Rate limit"):
+                    await client_a.call_tool("yani_journal_status", {"workspace": str(ws)})
+
+                # Independent second HTTP session sharing the same bearer has its own RPM budget
+                async with Client(
+                    StreamableHttpTransport(
+                        "http://localhost/mcp",
+                        headers={"Authorization": "Bearer shared-tok"},
+                        httpx_client_factory=_client_factory(),
+                    )
+                ) as client_b:
+                    res_b = await client_b.call_tool("yani_journal_status", {"workspace": str(ws)})
+                    assert json.loads(res_b.content[0].text)["workspace"] == str(ws.resolve())
+        finally:
+            srv_task.cancel()
+            await asyncio.gather(srv_task, return_exceptions=True)
