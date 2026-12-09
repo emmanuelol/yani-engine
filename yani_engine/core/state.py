@@ -1,35 +1,35 @@
 from __future__ import annotations
 
-from typing import Optional, Literal, List, Dict, Any
-from pydantic import BaseModel, Field, ValidationError
-
-from yani_engine.core.locks import _MEMORY_MUTEX, _KNOWLEDGE_MUTEX, _REGISTRY_LOCK, get_registry_lock, _FILE_LOCK
-from markdown_it import MarkdownIt
-import sys
-import os
-import subprocess
 import asyncio
-import signal
-
-import re
-import glob
-import shutil
 import filecmp
+import glob
 import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 from functools import lru_cache
-import logging
-from filelock import FileLock
-import filelock
+
+from markdown_it import MarkdownIt
+from pydantic import ValidationError
+
+from yani_engine.core.locks import (
+    _FILE_LOCK,
+    _KNOWLEDGE_MUTEX,
+    _MEMORY_MUTEX,
+    get_registry_lock,
+)
+from yani_engine.core.types import (
+    TaskBatchItem,  # noqa: F401
+    TaskBatchPayload,
+    UpdateTaskStatusPayload,
+)
 
 logger = logging.getLogger("yani_engine.core.state")
-
-
-from yani_engine.core.types import (
-    UpdateTaskStatusPayload,
-    TaskBatchItem,
-    TaskBatchPayload,
-)
 
 
 
@@ -322,14 +322,23 @@ class TaskRegistryCache:
         self._cache: dict | None = None
         self._dirty: bool = False
         self._lock: asyncio.Lock | None = None
+        self._cache_path: str | None = None
 
     def _get_lock(self) -> asyncio.Lock:
         if self._lock is None:
             self._lock = asyncio.Lock()
         return self._lock
 
+    def _ensure_scope(self, state: TaskRegistryState) -> None:
+        target_key = os.path.abspath(state.md_path)
+        if self._cache_path != target_key:
+            self._cache = None
+            self._dirty = False
+            self._cache_path = target_key
+
     async def get_or_load(self, state: TaskRegistryState) -> dict:
         async with self._get_lock():
+            self._ensure_scope(state)
             if self._cache is None:
                 self._cache = state._load_tasks_unlocked()
             return self._cache
@@ -343,9 +352,10 @@ class TaskRegistryCache:
         state: TaskRegistryState | None = None,
     ) -> str:
         async with self._get_lock():
+            if state is None:
+                state = TaskRegistryState()
+            self._ensure_scope(state)
             if self._cache is None:
-                if state is None:
-                    state = TaskRegistryState()
                 self._cache = state._load_tasks_unlocked()
 
             if task_id not in self._cache:
@@ -377,6 +387,7 @@ class TaskRegistryCache:
     def invalidate(self) -> None:
         self._cache = None
         self._dirty = False
+        self._cache_path = None
 
 
 _REGISTRY_CACHE = TaskRegistryCache()
@@ -451,7 +462,8 @@ def _invalidate_task_cache():
 
 
 def _atomic_write_memory_unlocked(content: str):
-    import os, uuid
+    import os
+    import uuid
     tmp_path = f".yani/tmp/memory_{uuid.uuid4().hex[:6]}.tmp"
     os.makedirs(".yani/tmp", exist_ok=True)
     with _FILE_LOCK:
@@ -565,7 +577,6 @@ class OrphanRecoveryScanner:
                 except FileNotFoundError:
                     pass
 
-                from rich.prompt import Confirm
                 from rich.console import Console
                 console = Console()
 
@@ -1011,7 +1022,8 @@ async def record_knowledge(title: str, entry_type: str, description: str, ration
                     os.makedirs("knowledge/entries", exist_ok=True)
                     
                     # 1. Native Sequential ID Generation
-                    import glob, re
+                    import glob
+                    import re
                     existing_entries = glob.glob("knowledge/entries/*.md")
                     highest_num = 0
                     for entry in existing_entries:
@@ -1063,8 +1075,8 @@ tags: [knowledge-registry]
 
                     # 4. Synchronous Index Update
                     if os.path.exists("sync_knowledge.py"):
-                        import subprocess
                         import asyncio
+                        import subprocess
                         try:
                             await asyncio.to_thread(subprocess.run, [sys.executable, "sync_knowledge.py"], capture_output=True, timeout=10)
                         except subprocess.TimeoutExpired:

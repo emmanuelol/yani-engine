@@ -1,0 +1,8 @@
+{
+  "name": "resume",
+  "description": "Detect stale locks, interrupted or paused sessions, and reconcile .yani/journal/ with memory.md and live git drift.",
+  "execute": {
+    "command": "./run_yani.sh",
+    "args": ["resume"]
+  }
+}

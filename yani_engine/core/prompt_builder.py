@@ -26,11 +26,35 @@ Usage:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
+
+
+def sort_tools_deterministically(tools: list[Any]) -> list[Any]:
+    """Return tools sorted deterministically by name for cache-safe static prefixes."""
+    return sorted(
+        tools,
+        key=lambda t: str(
+            t.get("name", "") if isinstance(t, dict) else getattr(t, "__name__", getattr(t, "name", str(t)))
+        ),
+    )
+
+
+def _format_tool_schemas_block(sorted_tools: list[Any]) -> str:
+    entries: list[dict[str, str]] = []
+    for t in sorted_tools:
+        if isinstance(t, dict):
+            name = str(t.get("name", ""))
+            desc = str(t.get("description", ""))
+        else:
+            name = str(getattr(t, "__name__", getattr(t, "name", str(t))))
+            desc = (getattr(t, "__doc__", "") or "").strip().splitlines()[0] if getattr(t, "__doc__", "") else ""
+        entries.append({"name": name, "description": desc[:200]})
+    return "# TOOL SCHEMAS (SORTED)\n" + json.dumps(entries, sort_keys=True, separators=(",", ":"))
 
 
 class PromptBuilder:
@@ -45,6 +69,53 @@ class PromptBuilder:
     def __init__(self, orchestrator: "LLMOrchestrator") -> None:
         self._o = orchestrator
         self._sys_inst_cache: dict[str, str] = {}
+
+    def build_cache_safe_prefix(
+        self,
+        *,
+        tools: list[Any],
+        system_rules: str,
+        policy_summary: str = "",
+        skill_rules: str = "",
+        repo_skeleton: str = "",
+        wave_task: str = "",
+        delta_hunks: str = "",
+        volatile_timestamp: str = "",
+    ) -> dict[str, Any]:
+        """Assemble strict static-to-volatile prompt ordering with deterministic prefix hash."""
+        sorted_tools = sort_tools_deterministically(list(tools or []))
+        tool_block = _format_tool_schemas_block(sorted_tools)
+        static_parts = [
+            tool_block,
+            f"# SYSTEM RULES\n{system_rules}".strip(),
+        ]
+        if policy_summary:
+            static_parts.append(f"# POLICY SUMMARY\n{policy_summary}".strip())
+        if skill_rules:
+            static_parts.append(f"# SKILL & CAVEMAN RULES\n{skill_rules}".strip())
+        if repo_skeleton:
+            static_parts.append(f"# REPO SKELETON\n{repo_skeleton}".strip())
+
+        static_prefix = "\n\n".join(static_parts)
+        prefix_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()
+
+        volatile_parts: list[str] = []
+        if wave_task:
+            volatile_parts.append(f"# WAVE TASK\n{wave_task}".strip())
+        if delta_hunks:
+            volatile_parts.append(f"# DELTA HUNKS\n{delta_hunks}".strip())
+        if volatile_timestamp:
+            volatile_parts.append(f"# TIMESTAMP\n{volatile_timestamp}".strip())
+        volatile_suffix = "\n\n".join(volatile_parts)
+        full_prompt = f"{static_prefix}\n\n{volatile_suffix}" if volatile_suffix else static_prefix
+
+        return {
+            "sorted_tools": sorted_tools,
+            "static_prefix": static_prefix,
+            "volatile_suffix": volatile_suffix,
+            "prefix_hash": prefix_hash,
+            "full_prompt": full_prompt,
+        }
 
     async def _get_sliced_memory(self, sections: list) -> str:
         """Extracts only specified sections from memory.md to minimize token consumption."""

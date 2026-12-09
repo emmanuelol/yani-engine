@@ -120,5 +120,5 @@ class AsyncSessionJournal:
             await asyncio.gather(*list(self._pending_tasks), return_exceptions=True)
 
     @staticmethod
-    def detect_session_status(entry: dict[str, Any]) -> str:
-        return _core.detect_session_status(entry)
+    def detect_session_status(entry: dict[str, Any], *, heartbeat_seconds: int = _core.DEFAULT_HEARTBEAT_SECONDS) -> str:
+        return _core.detect_session_status(entry, heartbeat_seconds=heartbeat_seconds)

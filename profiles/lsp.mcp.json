@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "mcp_language_server": {
+      "command": "mcp-language-server",
+      "args": [
+        "--workspace",
+        "${WORKTREE_PATH}",
+        "--lsp",
+        "basedpyright-langserver",
+        "--",
+        "--stdio"
+      ]
+    }
+  }
+}

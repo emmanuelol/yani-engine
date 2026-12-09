@@ -1,14 +1,14 @@
-import asyncio
 import os
-import shutil
-import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from yani_engine.commands.docs_handler import handle_update_docs
-from yani_engine.commands.handlers import handle_rollback, handle_status
+from yani_engine.commands.handlers import handle_rollback
 from yani_engine.commands.resume_handler import handle_resume
-from yani_engine.core.state import TaskRegistryState, ASTMemoryMapper, _invalidate_task_cache
+from yani_engine.core.state import TaskRegistryState, _invalidate_task_cache
 
 
 @pytest.fixture(autouse=True)
@@ -203,4 +203,88 @@ async def test_orchestrator_routing_no_legacy_crashes():
         # Verify 'iterate' routes correctly without raising ModuleNotFoundError
         await mock_orch.run("iterate", ["--prompt", "test"])
         mock_iterate.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cli_serve_mcp_runs_without_llm_keys(tmp_path, monkeypatch):
+    from yani_engine.cli import main as cli_main
+    from yani_engine.core.config import config, reset_provider_cache
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("YANI_PROVIDER", raising=False)
+    monkeypatch.setenv("YANI_MCP_TOKEN", "cli-test-token")
+    reset_provider_cache()
+
+    orig_vals = (
+        config.mcp_transport,
+        config.mcp_host,
+        config.mcp_port,
+        config.mcp_socket_path,
+        config.mcp_expose_gated_execute,
+        config.mcp_workspace_allowlist,
+        config.mcp_audit_in_sandbox,
+    )
+    sock_file = tmp_path / "mcp.sock"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "yani",
+            "serve-mcp",
+            "--transport",
+            "unix",
+            "--socket",
+            str(sock_file),
+            "--allow-workspace",
+            str(tmp_path),
+            "--expose-gated-execute",
+            "--audit-in-sandbox",
+        ],
+    )
+
+    try:
+        with (
+            patch(
+                "yani_engine.core.config.AppConfig.providers",
+                new_callable=lambda: property(lambda self: (_ for _ in ()).throw(AssertionError("providers accessed"))),
+            ),
+            patch("yani_engine.mcp_server.run_mcp_server_async", new_callable=AsyncMock) as mock_serve,
+        ):
+            await cli_main.main_async()
+            mock_serve.assert_awaited_once()
+            served_cfg = mock_serve.call_args.args[0]
+            assert served_cfg.transport == "unix"
+            assert served_cfg.socket_path == str(sock_file)
+            assert served_cfg.workspace_allowlist == (str(tmp_path),)
+            assert served_cfg.expose_gated_execute is True
+            assert served_cfg.audit_in_sandbox is True
+            assert served_cfg.bearer_token == "cli-test-token"
+    finally:
+        (
+            config.mcp_transport,
+            config.mcp_host,
+            config.mcp_port,
+            config.mcp_socket_path,
+            config.mcp_expose_gated_execute,
+            config.mcp_workspace_allowlist,
+            config.mcp_audit_in_sandbox,
+        ) = orig_vals
+        reset_provider_cache()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_serve_mcp_dispatch():
+    from yani_engine.core.orchestrator import LLMOrchestrator
+
+    with (
+        patch("yani_engine.core.mcp_manager.connect_mcp", new_callable=AsyncMock) as mock_connect,
+        patch("yani_engine.core.telemetry.init_telemetry"),
+        patch("yani_engine.mcp_server.run_mcp_server_async", new_callable=AsyncMock) as mock_serve,
+    ):
+        mock_orch = LLMOrchestrator()
+        await mock_orch.run("serve-mcp", [])
+        mock_connect.assert_not_called()
+        mock_serve.assert_awaited_once()
 

@@ -19,26 +19,40 @@ Concurrency contract:
     block so provider cleanup and archival still execute on budget kill.
 """
 
+import asyncio
 import os
 import re
 import shlex
-import asyncio
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from yani_engine.core._gate_core import format_bounded_digest, run_plane_c_gates
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
+from yani_engine.core.sandbox import execute_bash
 from yani_engine.core.state import (
     ASTMemoryMapper,
-    TaskRegistryState,
     OrphanRecoveryScanner,
-    update_task_registry_row,
+    TaskRegistryState,
     flush_task_registry,
+    update_task_registry_row,
 )
-from yani_engine.core.sandbox import execute_bash
 from yani_engine.core.types import BudgetExhaustedException
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
+
+
+def run_pre_diff_plane_c_gate(
+    repo_root: Path | None = None,
+    *,
+    files: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Run Plane-C gates before Diff-Gate; returns (blocked, bounded_digest_json)."""
+    root = repo_root or Path.cwd()
+    results = run_plane_c_gates(root, files=files)
+    blocked = any(r.blocking for r in results)
+    return blocked, format_bounded_digest(results)
 
 
 async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
@@ -53,6 +67,7 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
                       future --task-id / --max-attempts flags).
     """
     from rich.console import Console
+    from rich.markup import escape as rich_escape
     from rich.table import Table
 
     console = Console()
@@ -71,6 +86,27 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
         console.print("[green]No tasks currently awaiting review.[/green]")
         return
 
+    changed_files: list[str] | None = None
+    git_res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "--name-only", "HEAD"],
+        cwd=str(Path.cwd()),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if git_res.returncode == 0:
+        changed_files = [f for f in git_res.stdout.splitlines() if f.strip()]
+
+    blocked, plane_c_digest = await asyncio.to_thread(
+        run_pre_diff_plane_c_gate,
+        Path.cwd(),
+        files=changed_files,
+    )
+    if blocked:
+        console.print(f"[red]Plane-C gate blocked Diff-Gate:[/red] {rich_escape(plane_c_digest)}")
+        return
+
 
     console.print(f"[cyan]Starting Native QA Harness Loop for {len(review_tasks)} task(s)...[/cyan]")
     results_summary: list[tuple[str, str, str]] = []
@@ -86,6 +122,7 @@ async def handle_audit(orchestrator: "LLMOrchestrator", args: list) -> None:
         # 1. Cross-process QA attempt guard (FileLock)
         # ------------------------------------------------------------------
         import json
+
         from filelock import FileLock as _FileLock
 
         qa_tracker_path = ".yani/qa_attempts.json"
@@ -215,6 +252,7 @@ Success Criteria: {success_criteria}
             model_name=model_name,
             tools=orchestrator._get_tools_for_command("audit"),
             system_instruction=sys_inst,
+            session_role="brain",
         )
 
         with console.status(f"[cyan]LLM Evaluator analyzing {t_id}...[/cyan]", spinner="dots") as status:

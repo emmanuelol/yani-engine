@@ -30,6 +30,7 @@ else:
 SCHEMA_VERSION = 1
 DEFAULT_MAX_BLOB_BYTES = 50 * 1024 * 1024  # 50 MB LRU cap
 BLOB_OFFLOAD_THRESHOLD = 3072  # Keep JSONL lines safely below PIPE_BUF (4 KB)
+DEFAULT_HEARTBEAT_SECONDS = 900  # Cross-host / PID-reuse active session staleness threshold
 
 _SENSITIVE_KEYS = {
     "api_key",
@@ -161,7 +162,7 @@ def atomic_write_json(target: Path, payload: Any, *, mode: int = 0o600) -> None:
 
 
 @contextlib.contextmanager
-def journal_lock(root: str | Path) -> Iterator[Path]:
+def journal_lock(root: str | Path, *, nonblocking: bool = False) -> Iterator[Path]:
     """Acquire exclusive OS-level cooperative lock on .yani/journal/.lock."""
     jdir = _ensure_journal_dirs(root)
     lock_path = jdir / ".lock"
@@ -169,9 +170,16 @@ def journal_lock(root: str | Path) -> Iterator[Path]:
     _chmod_0600(lock_path)
     try:
         if os.name == "nt":  # pragma: no cover
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+            try:
+                msvcrt.locking(fd, mode, 1)
+            except OSError as exc:
+                if nonblocking:
+                    raise BlockingIOError("journal lock is held by another process") from exc
+                raise
         else:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+            fcntl.flock(fd, flags)
         try:
             yield jdir
         finally:
@@ -210,7 +218,69 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
-def evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None = None) -> None:
+def referenced_blobs(jdir: Path) -> set[str]:
+    """Return blob filenames (<sha256>.json) referenced by unarchived .jsonl logs (mtime/size cached)."""
+    referenced: set[str] = set()
+    if not jdir.is_dir():
+        return referenced
+
+    cache_path = jdir / ".blob_refs_cache.json"
+    files_cache: dict[str, dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cache, dict) and isinstance(raw_cache.get("files"), dict):
+                files_cache = raw_cache["files"]
+        except Exception:
+            files_cache = {}
+
+    new_cache: dict[str, dict[str, Any]] = {}
+    dirty = False
+    for p in jdir.glob("*.jsonl"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        cached = files_cache.get(p.name)
+        if (
+            isinstance(cached, dict)
+            and cached.get("mtime_ns") == st.st_mtime_ns
+            and cached.get("size") == st.st_size
+            and isinstance(cached.get("blobs"), list)
+        ):
+            blobs_list = [b for b in cached["blobs"] if isinstance(b, str) and b]
+        else:
+            dirty = True
+            seen_for_file: set[str] = set()
+            for ev in _read_events_unlocked(p):
+                sha = ev.get("blob_sha256")
+                if isinstance(sha, str) and sha:
+                    seen_for_file.add(f"{sha}.json")
+            blobs_list = sorted(seen_for_file)
+        new_cache[p.name] = {
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+            "blobs": blobs_list,
+        }
+        referenced.update(blobs_list)
+
+    if dirty or set(new_cache.keys()) != set(files_cache.keys()):
+        try:
+            atomic_write_json(cache_path, {"schema_version": SCHEMA_VERSION, "files": new_cache})
+        except OSError:
+            pass
+    return referenced
+
+
+_referenced_blobs = referenced_blobs
+
+
+def evict_blobs_lru(
+    blobs_dir: Path,
+    max_blob_bytes: int,
+    keep_name: str | None = None,
+    protected: set[str] | None = None,
+) -> None:
     if max_blob_bytes <= 0 or not blobs_dir.is_dir():
         return
     entries: list[tuple[float, int, Path]] = []
@@ -234,11 +304,19 @@ def evict_blobs_lru(blobs_dir: Path, max_blob_bytes: int, keep_name: str | None 
             break
         if keep_name and p.name == keep_name:
             continue
+        if protected and p.name in protected:
+            continue
         try:
             p.unlink()
             total -= size
         except OSError:
             pass
+
+    if total > max_blob_bytes:
+        print(
+            f"[journal] warning: blob store size {total} bytes exceeds cap {max_blob_bytes} bytes; all remaining blobs are protected",
+            file=sys.stderr,
+        )
 
 
 def _write_blob_unlocked(
@@ -262,7 +340,12 @@ def _write_blob_unlocked(
             os.utime(target, (now, now))
         except OSError:
             pass
-    evict_blobs_lru(blobs_dir, max_blob_bytes, keep_name=target.name)
+    evict_blobs_lru(
+        blobs_dir,
+        max_blob_bytes,
+        keep_name=target.name,
+        protected=referenced_blobs(jdir),
+    )
     return digest
 
 
@@ -324,6 +407,39 @@ def _read_events_unlocked(jsonl_path: Path) -> list[dict[str, Any]]:
     return events
 
 
+def _read_last_seq_unlocked(jsonl_path: Path) -> int:
+    """Return last valid event seq by scanning backward from EOF without reading full history."""
+    if not jsonl_path.is_file():
+        return 0
+    size = jsonl_path.stat().st_size
+    if size == 0:
+        return 0
+    chunk_size = 4096
+    pos = size
+    tail = b""
+    with open(jsonl_path, "rb") as f:
+        while pos > 0:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            f.seek(pos, os.SEEK_SET)
+            buf = f.read(read_len) + tail
+            lines = buf.splitlines()
+            start_idx = 1 if pos > 0 else 0
+            for raw in reversed(lines[start_idx:]):
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and "seq" in parsed:
+                        return int(parsed["seq"])
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    continue
+            tail = lines[0] if lines else b""
+    events = _read_events_unlocked(jsonl_path)
+    return int(events[-1].get("seq", 0)) if events else 0
+
+
 def read_events(root: str | Path, session_id: str) -> list[dict[str, Any]]:
     """Read valid events for session_id, tolerating truncated trailing lines."""
     jsonl_path = journal_dir(root) / f"{session_id}.jsonl"
@@ -339,14 +455,14 @@ def append_event(
     critical: bool = True,
     ts: str | None = None,
     max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
+    nonblocking: bool = False,
 ) -> dict[str, Any]:
     """Append event to <session_id>.jsonl under OS lock with tail sanitization."""
-    with journal_lock(root) as jdir:
+    with journal_lock(root, nonblocking=nonblocking) as jdir:
         jsonl_path = jdir / f"{session_id}.jsonl"
         is_new_file = not jsonl_path.exists()
         truncated_bytes = _sanitize_jsonl_tail(jsonl_path)
-        existing = _read_events_unlocked(jsonl_path)
-        next_seq = (existing[-1].get("seq", 0) + 1) if existing else 1
+        next_seq = _read_last_seq_unlocked(jsonl_path) + 1
 
         clean_data = redact_secrets(data or {})
         record: dict[str, Any] = {
@@ -378,6 +494,35 @@ def append_event(
             os.close(fd)
         if critical and is_new_file:
             _fsync_dir(jdir)
+        if not session_id.startswith("S-hook-") and event in (
+            "heartbeat",
+            "task_started",
+            "session_start",
+            "pause",
+            "llm_turn",
+        ):
+            try:
+                idx = _load_or_rebuild_index_unlocked(jdir)
+                e = idx["sessions"].setdefault(
+                    session_id,
+                    {
+                        "session_id": session_id,
+                        "status": "active",
+                        "started_at": record["ts"],
+                    },
+                )
+                e["last_ts"] = record["ts"]
+                e["last_seq"] = record["seq"]
+                for k in ("host", "mode", "pid", "hostname", "plan_hash", "git_head", "branch", "next_scope"):
+                    if k in clean_data and clean_data[k] is not None:
+                        e[k] = clean_data[k]
+                if event == "pause":
+                    e["status"] = "paused"
+                elif event in ("session_start", "task_started"):
+                    e["status"] = "active"
+                atomic_write_json(jdir / "index.json", idx)
+            except OSError:
+                pass
         return record
 
 
@@ -389,6 +534,8 @@ def _rebuild_index_unlocked(jdir: Path) -> dict[str, Any]:
     index = _empty_index()
     for p in sorted(jdir.glob("*.jsonl")):
         sid = p.stem
+        if sid.startswith("S-hook-"):
+            continue
         events = _read_events_unlocked(p)
         if not events:
             continue
@@ -421,11 +568,11 @@ def _rebuild_index_unlocked(jdir: Path) -> dict[str, Any]:
                 entry["last_phase"] = d["phase"]
             if etype == "pause":
                 entry["status"] = "paused"
-            elif etype in ("session_completed", "completed", "task_completed"):
+            elif etype in ("session_completed", "completed"):
                 entry["status"] = "completed"
             elif etype in ("interrupted", "session_interrupted", "task_failed"):
                 entry["status"] = "interrupted"
-            elif etype == "session_start":
+            elif etype in ("session_start", "plan_created", "task_started"):
                 entry["status"] = "active"
         index["sessions"][sid] = entry
 
@@ -480,22 +627,50 @@ def update_index(root: str | Path, mutate: Callable[[dict[str, Any]], Any]) -> d
         return data
 
 
-def detect_session_status(entry: dict[str, Any]) -> str:
-    """Distinguish active local process from crashed/interrupted session via pid+hostname."""
+def detect_session_status(
+    entry: dict[str, Any],
+    *,
+    heartbeat_seconds: int = DEFAULT_HEARTBEAT_SECONDS,
+) -> str:
+    """Distinguish active local/remote process from crashed/interrupted session."""
     status = str(entry.get("status") or "unknown")
     if status != "active":
         return status
     pid = entry.get("pid")
     hostname = entry.get("hostname")
     if hostname and hostname == socket.gethostname() and isinstance(pid, int) and pid > 0:
+        if os.name == "nt":  # pragma: no cover - Windows safe PID probe
+            try:
+                import ctypes
+
+                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    return "interrupted"
+                ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return "interrupted"
+            except PermissionError:
+                pass
+            except OSError:
+                return "interrupted"
+
+    # Cross-host, missing local PID, or secondary PID-reuse check: classify via heartbeat staleness
+    last_ts_raw = entry.get("last_ts")
+    if isinstance(last_ts_raw, str) and last_ts_raw.strip() and heartbeat_seconds > 0:
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return "interrupted"
-        except PermissionError:
-            return "active"
-        except OSError:
-            return "interrupted"
+            parsed = datetime.datetime.fromisoformat(last_ts_raw.strip())
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            age = (datetime.datetime.now(datetime.timezone.utc) - parsed).total_seconds()
+            if age > heartbeat_seconds:
+                return "interrupted"
+        except ValueError:
+            pass
     return "active"
 
 

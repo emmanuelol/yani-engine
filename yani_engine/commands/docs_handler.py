@@ -18,17 +18,17 @@ I/O contract:
   - memory.md writes are guarded by _MEMORY_MUTEX + get_registry_lock().
 """
 
+import asyncio
+import glob
 import os
 import re
-import glob
-import asyncio
 import subprocess
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from yani_engine.core.config import config
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import ASTMemoryMapper, register_task_batch
-from yani_engine.core.config import config
 
 if TYPE_CHECKING:
     from yani_engine.core.orchestrator import LLMOrchestrator
@@ -44,8 +44,8 @@ async def handle_update_docs(orchestrator: "LLMOrchestrator", args: list) -> Non
         args:         Raw CLI argument list forwarded from run().
     """
     from rich.console import Console
-    from rich.table import Table
     from rich.prompt import Prompt
+    from rich.table import Table
 
     console = Console()
 

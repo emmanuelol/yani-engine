@@ -91,7 +91,12 @@ async def test_async_session_journal_parity_and_enospc_resilience(tmp_path):
 @pytest.mark.asyncio
 async def test_telemetry_journal_sink_mirrors_events(tmp_path):
     from yani_engine.core.journal import AsyncSessionJournal
-    from yani_engine.core.telemetry import bind_journal_session, get_logger, init_telemetry, shutdown_telemetry
+    from yani_engine.core.telemetry import (
+        bind_journal_session,
+        get_logger,
+        init_telemetry,
+        shutdown_telemetry,
+    )
 
     init_telemetry(enable_telemetry=False, log_format="json")
     j = AsyncSessionJournal(tmp_path)
@@ -133,9 +138,15 @@ async def test_archiver_rotates_stale_journal_sessions_and_enforces_lru(tmp_path
 @pytest.mark.asyncio
 async def test_telemetry_contextvar_isolation_and_archiver_without_memory_md(tmp_path):
     import asyncio
+
     from yani_engine.core.archiver import archive_stale_sessions
     from yani_engine.core.journal import AsyncSessionJournal
-    from yani_engine.core.telemetry import bind_journal_session, get_logger, init_telemetry, shutdown_telemetry
+    from yani_engine.core.telemetry import (
+        bind_journal_session,
+        get_logger,
+        init_telemetry,
+        shutdown_telemetry,
+    )
 
     init_telemetry(enable_telemetry=False, log_format="json")
     j = AsyncSessionJournal(tmp_path)
@@ -169,3 +180,23 @@ async def test_telemetry_contextvar_isolation_and_archiver_without_memory_md(tmp
         assert (tmp_path / ".yani" / "journal" / "archive" / "S-nomem.jsonl").is_file()
     finally:
         os.chdir(orig)
+
+
+def test_config_journal_heartbeat_default_900_and_cli_force(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from yani_engine.cli import main as cli_main
+    from yani_engine.core.config import AppConfig
+
+    cfg = AppConfig()
+    assert cfg.journal_heartbeat_seconds == 900
+    assert cfg.force_resume is False
+
+    mock_orch = MagicMock()
+    mock_orch.run = AsyncMock()
+    monkeypatch.setattr(cli_main.config, "force_resume", False)
+    monkeypatch.setattr("sys.argv", ["yani", "resume", "--force"])
+    with patch("yani_engine.cli.main.LLMOrchestrator", return_value=mock_orch):
+        cli_main.main()
+    assert cli_main.config.force_resume is True
+    mock_orch.run.assert_awaited_once_with("resume", ["--force"])

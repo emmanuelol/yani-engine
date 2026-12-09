@@ -35,7 +35,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v3
         with:
-          version: "latest"
+          version: "0.6.14"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -55,6 +55,7 @@ jobs:
           python scripts/check_deps_parity.py
           python scripts/lint_frontmatter.py
           python scripts/build_claude_bundle.py --check
+          pytest tests/test_adr_contracts.py tests/test_parity_gate.py -k parity -v
 
       - name: Validate Multi-Host Manifests (Gemini & Dual Claude Strict)
         run: |
@@ -68,7 +69,70 @@ jobs:
           AGY_MODEL: "gemini-3.6-flash"
         run: |
           source .venv/bin/activate
-          pytest tests/ -v
+          pytest tests/ -v -m "not plane_c_toolchain" --strict-markers
+
+  mcp-supply-chain:
+    name: MCP Supply-Chain & Hash Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (For Pinned MCP Servers)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.6.14"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Go (For Pinned mcp-language-server)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Verify Lockfile Consistency (uv lock --check)
+        run: uv lock --check
+
+      - name: Install Dependencies
+        run: |
+          uv venv .venv
+          source .venv/bin/activate
+          uv pip install -r requirements.txt
+          uv pip install basedpyright==1.40.2
+          uv pip install -e .
+
+      - name: Install Pinned Local MCP Servers
+        run: |
+          npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7
+          CGO_ENABLED=0 go install github.com/isaacphi/mcp-language-server@v0.1.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize CodeGraph Index for Deterministic Schema Surface
+        env:
+          DO_NOT_TRACK: "1"
+          CODEGRAPH_TELEMETRY: "0"
+        run: |
+          codegraph init -y --local-only
+
+      - name: Verify MCP Version Pins & Schema Hashes
+        run: |
+          source .venv/bin/activate
+          python3 scripts/verify_mcp_hashes.py --check-pins .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json
+          python3 scripts/verify_mcp_hashes.py --check-hashes --local-only
+
+      - name: Run Static Zero-Execution MCP Poisoning & Pin Gate
+        run: |
+          source .venv/bin/activate
+          python3 scripts/verify_mcp_hashes.py --scan-poisoning .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json tests/fixtures/mcp_tools_list.json skills/*/SKILL.md
 
   docker-test:
     name: Build & Validate Dockerfile.test
@@ -88,8 +152,9 @@ jobs:
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test python3 /workspace/scripts/build_claude_bundle.py --check
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test claude plugin validate /workspace --strict
           docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test claude plugin validate /workspace/claude-plugin --strict
-          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_journal_resilience.py tests/test_hook_bridge.py -v
-          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest -v
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_adr_contracts.py tests/test_parity_gate.py -k parity -v
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest tests/test_journal_stdlib.py tests/test_journal_resilience.py tests/test_lite_session_helpers.py tests/test_hook_bridge.py -v
+          docker run --rm -v "${{ github.workspace }}:/workspace" yani-engine:test pytest -v --strict-markers
 
   release:
     name: Create GitHub Release

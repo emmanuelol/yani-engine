@@ -1,44 +1,59 @@
 import asyncio
-import hashlib
 import os
 import signal
 import socket
-import subprocess
-import sys
-from dotenv import load_dotenv
-import argparse
-import subprocess
-import shlex
-import re
 from contextlib import AsyncExitStack
-import shutil
-import difflib
-
-
-from yani_engine.core.locks import _MEMORY_MUTEX, _REGISTRY_LOCK, get_registry_lock
-from yani_engine.core.sandbox import execute_bash, _ensure_warm_sandbox, _teardown_warm_sandbox, run_rtk
-from yani_engine.core.state import (
-    append_handoff_summary, append_session_log_row,
-    get_registry_lock, ASTMemoryMapper, 
-    update_task_registry_row, CheckpointManager, OrphanRecoveryScanner, 
-    TaskRegistryState, read_file, write_file_with_review,
-    read_code_block, record_knowledge, register_task_batch,
-    flush_task_registry
-)
-from yani_engine.core.planner import WavePlanner
-from yani_engine.core.llm_provider import AbstractLLMProvider
 
 from yani_engine.core.config import config
-from yani_engine.core.archiver import archive_stale_sessions
-
-
+from yani_engine.core.locks import get_registry_lock  # noqa: F401
+from yani_engine.core.sandbox import (
+    _teardown_warm_sandbox,
+    execute_bash,
+    run_rtk,
+)
+from yani_engine.core.state import (
+    TaskRegistryState,
+    append_handoff_summary,
+    flush_task_registry,
+    read_code_block,
+    read_file,
+    record_knowledge,
+    register_task_batch,
+    update_task_registry_row,
+    write_file_with_review,
+)
 from yani_engine.core.types import (
     BudgetExhaustedException,
-    DependencyGraphError,
-    UpdateTaskStatusPayload,
-    TaskBatchItem,
-    TaskBatchPayload,
+    DependencyGraphError,  # noqa: F401
+    TaskBatchItem,  # noqa: F401
+    TaskBatchPayload,  # noqa: F401
+    UpdateTaskStatusPayload,  # noqa: F401
 )
+
+
+class WaveInputCeilingError(BudgetExhaustedException):
+    """Raised when projected wave input exceeds task_input_ceiling_tokens (fail-closed)."""
+    pass
+
+
+def _load_task_input_ceiling_tokens() -> int:
+    import logging
+    import tomllib
+    from pathlib import Path
+
+    for candidate in (
+        Path.cwd() / "policies" / "yani-safety.toml",
+        Path(__file__).resolve().parent.parent.parent / "policies" / "yani-safety.toml",
+    ):
+        if candidate.is_file():
+            try:
+                data = tomllib.loads(candidate.read_text(encoding="utf-8"))
+                val = data.get("plane_t", {}).get("task_input_ceiling_tokens")
+                if isinstance(val, int) and val > 0:
+                    return val
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                logging.getLogger(__name__).warning("Failed to parse %s: %s", candidate, exc)
+    return 48000
 
 
 class PlanValidator:
@@ -53,11 +68,15 @@ class BudgetManager:
         for line in config_text.splitlines():
             line = line.strip()
             if line.startswith("- budget_limit:"):
-                try: self.budget_limit = int(line.split(":")[1].strip())
-                except ValueError: pass
+                try:
+                    self.budget_limit = int(line.split(":")[1].strip())
+                except ValueError:
+                    pass
             elif line.startswith("- budget_threshold_pct:"):
-                try: self.threshold_pct = int(line.split(":")[1].strip())
-                except ValueError: pass
+                try:
+                    self.threshold_pct = int(line.split(":")[1].strip())
+                except ValueError:
+                    pass
                 
         self.shutdown_threshold = int(self.budget_limit * (self.threshold_pct / 100.0))
                     
@@ -152,6 +171,58 @@ class LLMOrchestrator:
             
         return filtered
 
+    def enforce_wave_input_ceiling(
+        self,
+        projected_tokens: int,
+        *,
+        ceiling_tokens: int | None = None,
+    ) -> None:
+        """Fail closed if projected wave input exceeds task_input_ceiling_tokens."""
+        limit = ceiling_tokens if ceiling_tokens is not None else _load_task_input_ceiling_tokens()
+        if projected_tokens > limit:
+            raise WaveInputCeilingError(
+                f"Projected wave input ({projected_tokens} tokens) exceeds ceiling ({limit}); "
+                "split wave instead of retrying with larger prompt"
+            )
+
+    async def build_fresh_wave_context(
+        self,
+        *,
+        wave_index: int,
+        tasks: list[dict],
+        radius_skeleton: str = "",
+        wave_delta: str = "",
+        ceiling_tokens: int | None = None,
+    ) -> dict:
+        """Boot O(1) fresh wave worker context with empty transcript and ceiling enforcement."""
+        static_sys = await self.prompt_builder._get_system_instructions(command="execute")
+        task_summary = ", ".join(f"{t.get('id')}:{t.get('title', '')}" for t in tasks)
+        assembled = self.prompt_builder.build_cache_safe_prefix(
+            tools=[],
+            system_rules=static_sys,
+            repo_skeleton=radius_skeleton,
+            wave_task=f"Wave {wave_index}: {task_summary}",
+            delta_hunks=wave_delta,
+        )
+        prompt_text = assembled["full_prompt"]
+        if prompt_text.startswith("# TOOL SCHEMAS (SORTED)\n[]\n\n"):
+            prompt_text = prompt_text[len("# TOOL SCHEMAS (SORTED)\n[]\n\n"):]
+        projected_tokens = len(prompt_text) // 4
+        self.enforce_wave_input_ceiling(projected_tokens, ceiling_tokens=ceiling_tokens)
+        return {
+            "wave_index": wave_index,
+            "worker_history": [],
+            "prefix_hash": assembled["prefix_hash"],
+            "prompt": prompt_text,
+            "projected_tokens": projected_tokens,
+        }
+
+    async def compact_at_wave_boundary(self, *, wave_index: int) -> dict:
+        """Invoke archiver compaction strictly at wave boundaries."""
+        from yani_engine.core.archiver import compact_wave_boundary
+
+        return await compact_wave_boundary(wave_index)
+
     async def _graceful_shutdown(self, task_id: str = None, reason: str = "budget"):
         if not hasattr(self, "_shutdown_lock"):
             self._shutdown_lock = asyncio.Lock()
@@ -228,7 +299,11 @@ class LLMOrchestrator:
             self.model = config.model_fast
         print(f"yani-engine running command: {command}")
 
-        from yani_engine.core.telemetry import init_telemetry, shutdown_telemetry, trace_span
+        from yani_engine.core.telemetry import (
+            init_telemetry,
+            shutdown_telemetry,
+            trace_span,
+        )
 
         init_telemetry(
             service_name="yani-engine",
@@ -240,13 +315,17 @@ class LLMOrchestrator:
 
         if command == "resume":
             from yani_engine.commands.resume_handler import handle_resume
-            result = await handle_resume(self, args)
+            resume_args = list(args or [])
+            if getattr(config, "force_resume", False) and "--force" not in resume_args:
+                resume_args.append("--force")
+            result = await handle_resume(self, resume_args)
             if result != "execute":
                 return
+            args = [a for a in resume_args if a != "--force"]
             command = "execute"
 
         # Skip MCP initialization for commands that do not need structural code analysis or semantic search
-        if command not in ("status", "rollback", "report", "pause"):
+        if command not in ("status", "rollback", "report", "pause", "serve-mcp"):
             from yani_engine.core.mcp_manager import connect_mcp
             await connect_mcp(self)
 
@@ -279,6 +358,9 @@ class LLMOrchestrator:
                 elif command == "start":
                     from yani_engine.commands.llm_handlers import handle_start
                     await handle_start(self, args)
+                elif command == "serve-mcp":
+                    from yani_engine.mcp_server import run_mcp_server_async
+                    await run_mcp_server_async(config.build_fastmcp_config())
                 else:
                     print(f"Error: Unknown command '{command}'")
 
@@ -324,8 +406,8 @@ class LLMOrchestrator:
             if self._signal_tasks:
                 await asyncio.gather(*list(self._signal_tasks), return_exceptions=True)
 
-            from yani_engine.core.sandbox import _teardown_warm_sandbox
             from yani_engine.core.archiver import archive_stale_sessions
+            from yani_engine.core.sandbox import _teardown_warm_sandbox
             from yani_engine.core.telemetry import bind_journal_session
 
             if getattr(self, "journal", None) is not None:
@@ -333,7 +415,7 @@ class LLMOrchestrator:
             bind_journal_session(None, None)
 
             await _teardown_warm_sandbox()
-            if command not in ["status", "report"]:
+            if command not in ["status", "report", "serve-mcp"]:
                 await archive_stale_sessions()
 
             if hasattr(self, "providers"):

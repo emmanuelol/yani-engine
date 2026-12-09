@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -64,6 +63,7 @@ async def test_pause_command_and_cli_choices(tmp_path):
 @pytest.mark.asyncio
 async def test_agent_loop_and_task_executor_emit_journal_events(tmp_path):
     from google.genai.types import Part
+
     from yani_engine.core.llm_provider import AbstractLLMProvider
     from yani_engine.core.orchestrator import LLMOrchestrator
     from yani_engine.core.task_executor import TaskExecutor
@@ -145,6 +145,8 @@ async def test_agent_loop_and_task_executor_emit_journal_events(tmp_path):
         assert "tool_call" in etypes
         assert "checkpoint" in etypes
         assert "task_completed" in etypes
+        assert etypes.count("task_started") == 1
+        assert etypes.count("task_completed") == 1
     finally:
         os.chdir(orig)
 
@@ -184,10 +186,12 @@ async def test_resume_handler_reconciles_journal_and_is_idempotent(tmp_path):
         mock_orch = MagicMock()
         mock_orch.journal = j
         with patch("yani_engine.core.config.config.verbose", False):
-            res1 = await handle_resume(mock_orch, [])
+            # Fail-closed on git_drift without --force
+            assert await handle_resume(mock_orch, []) is None
+            res1 = await handle_resume(mock_orch, ["--force"])
             assert res1 == "execute"
             # Double resume must be idempotent (no tasks duplicated, second call sees no interrupted tasks)
-            res2 = await handle_resume(mock_orch, [])
+            res2 = await handle_resume(mock_orch, ["--force"])
             assert res2 is None
 
         tasks = await TaskRegistryState().load_tasks()
@@ -216,6 +220,7 @@ def test_cli_help_includes_pause():
 @pytest.mark.asyncio
 async def test_parallel_task_executors_isolate_sessions_and_signal_shutdown_reason(tmp_path):
     import asyncio
+
     from yani_engine.core.llm_provider import AbstractLLMProvider
     from yani_engine.core.orchestrator import LLMOrchestrator
     from yani_engine.core.task_executor import TaskExecutor
@@ -320,6 +325,7 @@ def test_env_example_includes_journal_and_max_tokens():
 async def test_orchestrator_double_signal_and_cancelled_error_cleanup(tmp_path):
     import asyncio
     import signal
+
     from yani_engine.core.orchestrator import LLMOrchestrator
 
     orig = os.getcwd()
@@ -379,3 +385,100 @@ async def test_orchestrator_double_signal_and_cancelled_error_cleanup(tmp_path):
         assert orch._signal_tasks == set()
     finally:
         os.chdir(orig)
+
+
+@pytest.mark.asyncio
+async def test_backoff_emits_heartbeat_journal_event(tmp_path):
+    from types import SimpleNamespace
+
+    from yani_engine.core.agent_loop import AgentRunner
+    from yani_engine.core.journal import AsyncSessionJournal
+
+    journal = AsyncSessionJournal(tmp_path)
+    orch = SimpleNamespace(journal=journal, active_session_id="S-hb", model="test-model")
+    runner = AgentRunner(orch)  # type: ignore[arg-type]
+
+    calls = 0
+
+    class FakeProvider:
+        async def send_message(self, _chat, _payload):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                err = RuntimeError("429 RESOURCE_EXHAUSTED")
+                err.status_code = 429  # type: ignore[attr-defined]
+                raise err
+            return SimpleNamespace(text="ok", usage=None, stop_reason="end_turn")
+
+    with patch("yani_engine.core.agent_loop.asyncio.sleep", new_callable=AsyncMock):
+        res = await runner._send_message_with_backoff(
+            None,
+            "hello",
+            FakeProvider(),
+            task_id="T-hb",
+            session_id="S-hb",
+        )
+    assert res.text == "ok"
+    await journal.flush()
+    events = await journal.read_events("S-hb")
+    heartbeats = [e for e in events if e["event"] == "heartbeat"]
+    assert len(heartbeats) == 1
+    assert heartbeats[0]["data"]["task_id"] == "T-hb"
+    assert heartbeats[0]["data"]["attempt"] == 1
+
+
+@pytest.mark.asyncio
+async def test_telemetry_bind_journal_session_does_not_duplicate_domain_events(tmp_path):
+    from types import SimpleNamespace
+
+    from yani_engine.core.agent_loop import AgentRunner
+    from yani_engine.core.journal import AsyncSessionJournal
+    from yani_engine.core.telemetry import bind_journal_session, get_logger
+
+    journal = AsyncSessionJournal(tmp_path)
+    bind_journal_session(journal, "S-nodup")
+    try:
+        log = get_logger("test_nodup")
+        log.info("task_started", task_id="T-1")
+        log.info("llm_turn", task_id="T-1")
+        log.info("tool_call", tool="read_file")
+        log.info("task_completed", task_id="T-1")
+
+        orch = SimpleNamespace(journal=journal, active_session_id="S-nodup", model="test-model")
+        runner = AgentRunner(orch)  # type: ignore[arg-type]
+        runner._record_llm_turn(
+            SimpleNamespace(usage=None, stop_reason="end_turn"),
+            SimpleNamespace(),
+            "T-1",
+            session_id="S-nodup",
+        )
+        await journal.flush()
+        events = await journal.read_events("S-nodup")
+        llm_turns = [e for e in events if e["event"] == "llm_turn"]
+        assert len(llm_turns) == 1
+        assert not [e for e in events if e["event"] in ("task_started", "tool_call", "task_completed")]
+    finally:
+        bind_journal_session(None, None)
+
+
+@pytest.mark.asyncio
+async def test_async_heartbeat_advances_staleness_clock(tmp_path):
+    import socket
+    from datetime import datetime, timedelta, timezone
+
+    host = socket.gethostname()
+    j = AsyncSessionJournal(tmp_path)
+    await j.append_event("S-hb-int", "session_start", {"pid": os.getpid(), "hostname": host}, critical=True)
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=1000)).isoformat()
+    await j.update_index(
+        lambda idx: idx["sessions"]["S-hb-int"].update(
+            {"last_ts": stale_ts, "status": "active", "pid": os.getpid(), "hostname": host}
+        )
+    )
+    stale_entry = (await j.read_index())["sessions"]["S-hb-int"]
+    assert j.detect_session_status(stale_entry) == "interrupted"
+
+    j.enqueue_event("S-hb-int", "heartbeat", {"attempt": 1})
+    await j.flush()
+    entry = (await j.read_index())["sessions"]["S-hb-int"]
+    assert j.detect_session_status(entry) == "active"

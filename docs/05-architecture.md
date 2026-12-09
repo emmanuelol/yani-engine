@@ -292,4 +292,21 @@ flowchart LR
 * **Schema Integrity**: `UpdateTaskStatusPayload` enforces valid status enums (`pending`, `in_progress`, `completed`, `interrupted`, etc.) and regex task ID formats (`^T-\d{3,4}$`).
 * **Strict Character Capping**: `_format_validation_error` bounds return traces to $\le 1600$ characters, giving the LLM actionable error feedback without flooding prompt history on massive hallucinated strings.
 
+---
+
+## 12. Four-Plane Runtime Topology & Docker-Free Plugin Guarantee
+
+| Plane | Responsibility | Primary Components |
+| :--- | :--- | :--- |
+| **Plane A (Control & Orchestration)** | DAG wave planning, Diff-Gate review, session state & journaling | `LLMOrchestrator`, `WavePlanner`, `WaveExecutor`, `_journal_core.py` |
+| **Plane B (Code Intelligence & MCP)** | Cross-paradigm AST+LSP consensus, scoped diagnostics, doc lookup behind `McpPolicyGuard` | `codegraph` (`@colbymchenry/codegraph@1.6.7`), `mcp-language-server`, `context7` (`@upstash/context7-mcp@4.9.7`), `deepwiki` |
+| **Plane C (Deterministic Security Gates)** | Pre-LLM secret, SAST, SCA, and supply-chain gates emitting bounded 4-state verdicts | `_gate_core.py`, `gitleaks`, `semgrep`, `trivy`, `ast-grep`, `hook_bridge.py` |
+| **Plane T (Token & Cache Discipline)** | Cache-safe static prefixes, progressive disclosure, $O(1)$ fresh workers, OTel token metrics | `PromptBuilder`, `context_assembler.py`, `telemetry.py`, `policies/yani-safety.toml` `[plane_t]` |
+
+### Plugin & Supply-Chain Invariants
+* **Docker-Free `claude-plugin/`**: `claude-plugin/.mcp.json` ships only keyless, Docker-free MCP servers (pinned stdio `codegraph`/`context7` and zero-auth HTTP `deepwiki`) and never requires a local Docker daemon.
+* **Opt-In Gateway**: Containerized `docker mcp gateway run` isolation lives exclusively in [profiles/gateway.mcp.json](../profiles/gateway.mcp.json).
+* **Supply-Chain Verification**: [verify_mcp_hashes.py](../scripts/verify_mcp_hashes.py) enforces exact version pins (`--check-pins`) and tool schema SHA-256 parity (`--check-hashes`) against `.mcp.hashes.json`.
+
+
 

@@ -1,25 +1,34 @@
 {
   "name": "yani-engine",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Deterministic containment harness and atomic execution skills for AI coding agents.",
   "contextFileName": "SYSTEM_INSTRUCTIONS.md",
   "mcpServers": {
     "context7": {
       "command": "npx",
       "args": [
-        "-y",
-        "@upstash/context7-mcp"
+        "--package=@upstash/context7-mcp@4.9.7",
+        "context7-mcp"
       ]
     },
     "codegraph": {
       "command": "npx",
       "args": [
-        "-y",
-        "--package=@colbymchenry/codegraph",
+        "--package=@colbymchenry/codegraph@1.6.7",
         "codegraph",
         "serve",
-        "--mcp"
-      ]
+        "--mcp",
+        "--no-telemetry"
+      ],
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      }
+    },
+    "deepwiki": {
+      "type": "http",
+      "url": "https://mcp.deepwiki.com/mcp"
     }
   },
   "excludeTools": [

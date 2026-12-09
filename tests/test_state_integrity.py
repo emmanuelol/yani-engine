@@ -1,10 +1,11 @@
 import asyncio
 import os
-import pytest
-import shutil
 from unittest.mock import patch
-from yani_engine.core.state import write_file_with_review
-from yani_engine.core.state import ASTMemoryMapper
+
+import pytest
+
+from yani_engine.core.state import ASTMemoryMapper, write_file_with_review
+
 
 @pytest.mark.asyncio
 async def test_update_memory_registry_concurrency(tmp_path):
@@ -52,8 +53,10 @@ async def test_temp_file_collision(mock_confirm, mock_checkpoint, mock_subproces
     try:
         os.makedirs("api")
         os.makedirs("db")
-        with open("api/utils.py", "w") as f: f.write("api")
-        with open("db/utils.py", "w") as f: f.write("db")
+        with open("api/utils.py", "w") as f:
+            f.write("api")
+        with open("db/utils.py", "w") as f:
+            f.write("db")
         
         async def run_write(path):
             return await write_file_with_review(path, "new content", "T-test")

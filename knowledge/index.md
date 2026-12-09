@@ -1,9 +1,21 @@
----
-title: Knowledge Registry Index
-tags: [knowledge-registry, index]
----
-# Knowledge Registry Index
+# Knowledge Index
+
+## Decisions
+| ID | Title | Status | Created | Tags |
+|---|---|---|---|---|
 
 ## Successes
-| Entry | Status | Session | Created |
-|---|---|---|---|
+| ID | Title | Status | Created | Tags |
+|---|---|---|---|---|
+
+## Failures
+| ID | Title | Status | Created | Tags |
+|---|---|---|---|---|
+
+## Constraints
+| ID | Title | Status | Created | Tags |
+|---|---|---|---|---|
+
+## Insights
+| ID | Title | Status | Created | Tags |
+|---|---|---|---|---|

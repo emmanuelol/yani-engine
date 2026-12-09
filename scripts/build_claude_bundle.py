@@ -57,6 +57,26 @@ def _check_manifest_versions(expected_version: str) -> list[str]:
     return errors
 
 
+def _check_plugin_commands() -> tuple[list[str], int]:
+    errors: list[str] = []
+    on_disk = {f"commands/{p.name}" for p in (ROOT / "commands").glob("*.json")}
+    plugin_path = ROOT / "plugin.json"
+    if not plugin_path.is_file():
+        return ["Missing manifest: plugin.json"], len(on_disk)
+    try:
+        registered = set(json.loads(plugin_path.read_text(encoding="utf-8")).get("commands", []))
+    except Exception as exc:
+        return [f"Invalid JSON in plugin.json: {exc}"], len(on_disk)
+
+    missing = sorted(on_disk - registered)
+    extra = sorted(registered - on_disk)
+    if missing:
+        errors.append(f"plugin.json missing commands: {missing}")
+    if extra:
+        errors.append(f"plugin.json lists unknown commands: {extra}")
+    return errors, len(on_disk)
+
+
 def _build_plugin_manifest(version: str) -> bytes:
     manifest = {
         "name": "yani-engine",
@@ -181,6 +201,8 @@ def _collect_expected_files(version: str) -> dict[str, tuple[bytes, bool]]:
 def build_bundle() -> int:
     version = _read_ssot_version()
     ver_errors = _check_manifest_versions(version)
+    cmd_errors, _ = _check_plugin_commands()
+    ver_errors.extend(cmd_errors)
     if ver_errors:
         print(json.dumps({"ok": False, "errors": ver_errors}))
         return 1
@@ -203,6 +225,41 @@ def build_bundle() -> int:
     return 0
 
 
+def _check_codegraph_env_parity() -> list[str]:
+    """Ensure mcpServers.codegraph.env and --no-telemetry match across all three host configs."""
+    errors: list[str] = []
+    configs = {
+        ".mcp.json": ROOT / ".mcp.json",
+        "claude-plugin/.mcp.json": BUNDLE_DIR / ".mcp.json",
+        "gemini-extension.json": ROOT / "gemini-extension.json",
+    }
+    envs: dict[str, dict[str, Any]] = {}
+    for label, path in configs.items():
+        if not path.is_file():
+            errors.append(f"Missing host config for codegraph parity check: {label}")
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        cg = data.get("mcpServers", {}).get("codegraph", {})
+        args = cg.get("args", [])
+        if "--no-telemetry" not in args:
+            errors.append(f"{label}: codegraph.args missing --no-telemetry")
+        env = cg.get("env")
+        if not isinstance(env, dict):
+            errors.append(f"{label}: codegraph.env must be a dict")
+            continue
+        envs[label] = env
+
+    if len(envs) == len(configs):
+        baseline_label = ".mcp.json"
+        baseline = envs[baseline_label]
+        for label, env in envs.items():
+            if env != baseline:
+                errors.append(
+                    f"codegraph.env divergence between {baseline_label} ({baseline}) and {label} ({env})"
+                )
+    return errors
+
+
 def check_bundle() -> int:
     errors: list[str] = []
 
@@ -211,6 +268,9 @@ def check_bundle() -> int:
 
     version = _read_ssot_version()
     errors.extend(_check_manifest_versions(version))
+    cmd_errors, command_count = _check_plugin_commands()
+    errors.extend(cmd_errors)
+    errors.extend(_check_codegraph_env_parity())
 
     if not BUNDLE_DIR.is_dir() or BUNDLE_DIR.is_symlink():
         errors.append("claude-plugin/ directory missing or is symlink")
@@ -260,6 +320,7 @@ def check_bundle() -> int:
                 "action": "check",
                 "version": version,
                 "file_count": len(actual_files),
+                "command_count": command_count,
                 "errors": errors,
             }
         )

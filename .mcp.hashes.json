@@ -1,0 +1,67 @@
+{
+  "hashes": {
+    "claude-plugin:codegraph": {
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      },
+      "profile": "claude-plugin",
+      "server": "codegraph",
+      "sha256": "5ed9c254017d28ae62c2b06dd7ba332a3883e38f8d318f793f60038f002a7516",
+      "tool_count": 6
+    },
+    "claude-plugin:context7": {
+      "env": {},
+      "profile": "claude-plugin",
+      "server": "context7",
+      "sha256": "1c24d7f6a5bd09b6416ebe0eea92d0ee4abc79c64335f949ba5de16811cfd8ad",
+      "tool_count": 2
+    },
+    "gemini-extension:codegraph": {
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      },
+      "profile": "gemini-extension",
+      "server": "codegraph",
+      "sha256": "5ed9c254017d28ae62c2b06dd7ba332a3883e38f8d318f793f60038f002a7516",
+      "tool_count": 6
+    },
+    "gemini-extension:context7": {
+      "env": {},
+      "profile": "gemini-extension",
+      "server": "context7",
+      "sha256": "1c24d7f6a5bd09b6416ebe0eea92d0ee4abc79c64335f949ba5de16811cfd8ad",
+      "tool_count": 2
+    },
+    "lsp:mcp_language_server": {
+      "env": {},
+      "profile": "lsp",
+      "server": "mcp_language_server",
+      "sha256": "45a1aede9720270150cacc3d4ca59fe98bfeb349993df17ecb92af71c4ed4fe9",
+      "tool_count": 6
+    },
+    "root:codegraph": {
+      "env": {
+        "CODEGRAPH_MCP_TOOLS": "explore,node,impact,callers,callees,status",
+        "CODEGRAPH_NO_DAEMON": "1",
+        "DO_NOT_TRACK": "1"
+      },
+      "profile": "root",
+      "server": "codegraph",
+      "sha256": "5ed9c254017d28ae62c2b06dd7ba332a3883e38f8d318f793f60038f002a7516",
+      "tool_count": 6
+    },
+    "root:context7": {
+      "env": {},
+      "profile": "root",
+      "server": "context7",
+      "sha256": "1c24d7f6a5bd09b6416ebe0eea92d0ee4abc79c64335f949ba5de16811cfd8ad",
+      "tool_count": 2
+    }
+  },
+  "mode": "fixtures",
+  "schema_version": 1
+}

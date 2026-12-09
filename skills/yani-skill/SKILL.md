@@ -11,6 +11,7 @@ Cuentas con registro durable local en `.yani/journal/` (`ADR-003`) para continui
 
 ## Protocolo Durable Plan & Pause/Resume (`ADR-003`)
 - **Reanudar sesión pausada/interrumpida (antes de Recon):** Si `SessionStart` reporta una sesión previa o el usuario retoma trabajo, ejecuta `python3 "<skill_dir>/scripts/resume_session.py" --cwd . --format md` y verifica `git_drift` y `dirty_files` antes de continuar.
+- **Gate Fail-Closed de `git_drift`:** Si `resume_session.py` devuelve `"action": "hold"` / `"requires_confirmation": true` (exit `2`), **HALT inmediato** y pide confirmación humana explícita; usa `--force` únicamente tras autorización.
 - **Pausar hasta otra sesión:** Cuando el usuario pida pausar, ejecuta `python3 "<skill_dir>/scripts/resume_session.py" --cwd . --pause --next-scope "<siguiente alcance>"`.
 
 ## Resolución de Rutas (`<skill_dir>`)

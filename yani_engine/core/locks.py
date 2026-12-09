@@ -1,5 +1,6 @@
-import threading
 import asyncio
+import threading
+
 from filelock import FileLock
 
 

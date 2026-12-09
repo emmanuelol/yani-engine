@@ -85,8 +85,10 @@ To evolve additively into a 3-host repository (`agy` + Gemini CLI + Claude Code)
    - `post_turn` checks `payload.get("stop_hook_active")` first, audits working tree + untracked `??` directly against `plan["tasks"][*]["files_touched"]`, allows bootstrap-only Phase 2 pauses, and never runs `verify_evidence.py`/`cochange.py`.
    - `pre_compact` writes `.yani/last_compact_snapshot.json` atomically via `tempfile` + `os.replace` only when yani markers exist.
    - **Bounded Journal Writes (`ADR-003`):** `hook_bridge.py` is authorized to perform **best-effort** writes strictly inside `.yani/journal/**` ONLY when `_is_yani_project(cwd)` is already true (never creating `.yani/` or `.yani/journal/` in unrelated repositories). Journal I/O failures (`OSError`/`ENOSPC`) log to `stderr` and MUST NEVER alter fail-closed gate decisions. `SessionStart` outputs `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ...}}` (with `"decision": "allow"` and `"systemMessage"` for Gemini CLI, and omitted top-level `decision` for Claude Code).
-4. **Skill Path Portability:**
-   - All 13 `skills/*/SKILL.md` avoid `${extensionPath}` and repo-relative `skills/<name>/...` paths, using `<skill_dir>/...` resolution; all `INSTRUCTIONS.md` files stay intact for `PromptBuilder` runtime loading.
+4. **Skill Path & Command Registry Portability:**
+   - All 13 `skills/*/SKILL.md` avoid `${extensionPath}` and repo-relative `skills/<name>/...` paths, using `<skill_dir>/...` resolution; standalone script skills (`yani-skill`, `generate-demo`) omit `INSTRUCTIONS.md`, while the remaining 11 skills retain `INSTRUCTIONS.md` for `PromptBuilder` runtime loading.
+   - `commands/*.json` exposes all 11 interactive skills (`audit`, `execute`, `generate-demo`, `iterate`, `report`, `resume`, `rollback`, `start`, `status`, `update-docs`, `yani-skill`), while passive style/formatting skills (`caveman`, `obsidian-markdown`) are intentionally excluded from `commands/*.json`.
+   - **Manifest Ownership:** Root `plugin.json` is the active Antigravity (`agy`) contract; `gemini-extension.json` is the Gemini CLI contract; `.claude-plugin/marketplace.json` is the Claude Code self-marketplace; and `claude-plugin/.claude-plugin/plugin.json` is the generated Ruta B Claude bundle manifest, all version-locked to `pyproject.toml`.
 
 ---
 

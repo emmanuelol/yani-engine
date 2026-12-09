@@ -123,6 +123,12 @@ Calculate the tokens saved during this session by yani-engine's dynamic tool fil
 - Estimated Tool Calls Executed: {calculated_total}
 - Optimization Yield: ~{calculated_total * 25000} tokens saved
 - Engine Mechanism: Dynamic Tool Filtering & Sliced Memory Ingestion
+
+### Per-Wave Token & Cache Metrics
+
+| Wave | Input | Output | Cache Read | Cache Write | Schema/Turn | Cache Hit Ratio |
+|------|-------|--------|------------|-------------|-------------|-----------------|
+| {wave_id} | {yani.tokens.input} | {yani.tokens.output} | {yani.tokens.cache_read} | {yani.tokens.cache_write} | {yani.tokens.schema_per_turn} | {yani.cache.hit_ratio} |
 ```
 
 ---

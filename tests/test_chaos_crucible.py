@@ -1,14 +1,17 @@
 import os
-import glob
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
-import shutil
-import asyncio
-from unittest.mock import patch, MagicMock, AsyncMock
+
+from yani_engine.core.orchestrator import LLMOrchestrator as YaniEngineCLI
 
 # Import the modules we need to test
-from yani_engine.core.sandbox import _ensure_warm_sandbox, _teardown_warm_sandbox, execute_bash
-from yani_engine.core.orchestrator import LLMOrchestrator as YaniEngineCLI
+from yani_engine.core.sandbox import (
+    _ensure_warm_sandbox,
+)
 from yani_engine.core.state import OrphanRecoveryScanner
+
+
 @pytest.fixture
 def setup_test_env(tmp_path):
     """Sets up a clean testing directory with a fake memory.md."""
@@ -94,9 +97,10 @@ async def test_unattended_orphan_recovery_deadlock(mock_confirm, setup_test_env)
 
 # 3. test_native_qa_intercept_syntax_error()
 @pytest.mark.asyncio
+@patch("yani_engine.commands.audit_handler.run_pre_diff_plane_c_gate", return_value=(False, '{"ok":true}'))
 @patch("yani_engine.core.mcp_manager.connect_mcp", new_callable=AsyncMock)
 @patch("yani_engine.commands.audit_handler.subprocess.run")
-async def test_native_qa_intercept_syntax_error(mock_subprocess_run, mock_connect_mcp, setup_test_env):
+async def test_native_qa_intercept_syntax_error(mock_subprocess_run, mock_connect_mcp, _mock_plane_c, setup_test_env):
     """Asserts that the native audit loop intercepts syntax errors and blocks execution."""
     
     # Mock subprocess.run for uvx ruff check

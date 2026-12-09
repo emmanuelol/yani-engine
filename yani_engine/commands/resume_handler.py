@@ -55,6 +55,9 @@ async def handle_resume(
     if journal is None and os.path.isdir(os.path.join(".yani", "journal")):
         journal = AsyncSessionJournal(os.getcwd())
 
+    drift: list[str] = []
+    journal_error: str | None = None
+    latest_sid: str | None = None
     if journal is not None and os.path.isdir(os.path.join(".yani", "journal")):
         try:
             idx = await journal.read_index()
@@ -63,7 +66,10 @@ async def handle_resume(
                 latest_sid, latest_entry = max(
                     sessions.items(), key=lambda item: str(item[1].get("last_ts") or "")
                 )
-                eff_status = journal.detect_session_status(latest_entry)
+                eff_status = journal.detect_session_status(
+                    latest_entry,
+                    heartbeat_seconds=getattr(config, "journal_heartbeat_seconds", 900),
+                )
                 events = await journal.read_events(latest_sid)
                 next_scope = latest_entry.get("next_scope")
                 saved_head = latest_entry.get("git_head")
@@ -102,6 +108,7 @@ async def handle_resume(
                 if drift:
                     print(f"[Journal] Git drift detected: {', '.join(drift)}")
         except Exception as exc:
+            journal_error = str(exc)
             print(f"[Journal] Warning: failed reading session journal: {exc}")
 
     state = TaskRegistryState()
@@ -118,12 +125,55 @@ async def handle_resume(
         return None
 
     console = Console()
+    import argparse
+    force_parser = argparse.ArgumentParser(add_help=False)
+    force_parser.add_argument("--force", action="store_true")
+    parsed_force, _ = force_parser.parse_known_args(list(args or []))
+    force_resume = bool(parsed_force.force or getattr(config, "force_resume", False))
+    if journal_error and not force_resume:
+        if not config.verbose:
+            console.print(
+                f"[bold red]Session journal unreadable ({journal_error}). "
+                "Aborting headless resume; re-run with --force after confirmation.[/bold red]"
+            )
+            return None
+        if journal is not None and latest_sid:
+            journal.enqueue_event(latest_sid, "heartbeat", {"phase": "resume_prompt"}, critical=False)
+        confirm_j = Prompt.ask(
+            "Session journal unreadable. Resume anyway? [y/N]",
+            choices=["y", "n", "Y", "N"],
+            default="n",
+        )
+        if confirm_j.lower() != "y":
+            console.print("[yellow]Resume aborted due to unreadable session journal.[/yellow]")
+            return None
+
+    if drift and not force_resume:
+        if not config.verbose:
+            console.print(
+                f"[bold red]Git drift detected ({', '.join(drift)}). "
+                "Aborting headless resume; re-run with --force after confirmation.[/bold red]"
+            )
+            return None
+        if journal is not None and latest_sid:
+            journal.enqueue_event(latest_sid, "heartbeat", {"phase": "resume_prompt"}, critical=False)
+        confirm = Prompt.ask(
+            "Git drift detected. Resume anyway? [y/N]",
+            choices=["y", "n", "Y", "N"],
+            default="n",
+        )
+        if confirm.lower() != "y":
+            console.print("[yellow]Resume aborted due to git drift.[/yellow]")
+            return None
+
     console.print(
         f"\n[bold yellow]Found interrupted or stale tasks: {', '.join(interrupted)}[/bold yellow]"
     )
 
     # Verbose gate: prevent agent lockups on headless execution
     if config.verbose:
+        if journal is not None and latest_sid:
+            journal.enqueue_event(latest_sid, "heartbeat", {"phase": "resume_prompt"}, critical=False)
         choice = Prompt.ask(
             "How would you like to handle them? [R(esume)/B(Rollback)/S(Skip)]",
             choices=["R", "B", "S"],

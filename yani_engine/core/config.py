@@ -1,6 +1,7 @@
+#!/usr/bin/env python3
 import os
 import socket
-from typing import Any, Dict
+from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -26,7 +27,7 @@ def _is_local_alive(port: int = 11434) -> bool:
 
 # [FIX]: Global cache keyed by effective provider/key tuple to prevent leaking httpx connections
 # while automatically invalidating when provider or API keys change in CLI/tests.
-_GLOBAL_PROVIDER_CACHE: Dict[str, AbstractLLMProvider] | None = None
+_GLOBAL_PROVIDER_CACHE: dict[str, AbstractLLMProvider] | None = None
 _GLOBAL_PROVIDER_CACHE_KEY: tuple[Any, ...] | None = None
 
 
@@ -70,6 +71,17 @@ class AppConfig(BaseSettings):
     journal_enabled: bool = True
     journal_max_blob_mb: int = 50
     journal_retention_days: int = 30
+    journal_heartbeat_seconds: int = 900
+    force_resume: bool = False
+
+    # FastMCP Facade Server (Phase 5)
+    mcp_transport: str | None = None
+    mcp_host: str | None = None
+    mcp_port: int | None = None
+    mcp_socket_path: str | None = None
+    mcp_expose_gated_execute: bool | None = None
+    mcp_workspace_allowlist: list[str] | None = None
+    mcp_audit_in_sandbox: bool | None = None
 
     model_config = SettingsConfigDict(
         env_file=(os.path.expanduser("~/.gemini/config/plugins/yani-engine/.env"), ".env"),
@@ -84,7 +96,7 @@ class AppConfig(BaseSettings):
             self.model_heavy = DEFAULT_ANTHROPIC_HEAVY
 
     @property
-    def providers(self) -> Dict[str, AbstractLLMProvider]:
+    def providers(self) -> dict[str, AbstractLLMProvider]:
         global _GLOBAL_PROVIDER_CACHE, _GLOBAL_PROVIDER_CACHE_KEY
 
         eff_provider = (os.getenv("YANI_PROVIDER") or self.provider or "auto").strip().lower()
@@ -100,7 +112,7 @@ class AppConfig(BaseSettings):
         if _GLOBAL_PROVIDER_CACHE is not None and _GLOBAL_PROVIDER_CACHE_KEY == cache_key:
             return _GLOBAL_PROVIDER_CACHE
 
-        provs: Dict[str, AbstractLLMProvider] = {}
+        provs: dict[str, AbstractLLMProvider] = {}
 
         if eff_provider == "anthropic":
             if not anth_key:
@@ -141,6 +153,35 @@ class AppConfig(BaseSettings):
         _GLOBAL_PROVIDER_CACHE = provs
         _GLOBAL_PROVIDER_CACHE_KEY = cache_key
         return provs
+
+    def build_fastmcp_config(self, repo_root: Any = None) -> Any:
+        from dataclasses import replace
+
+        from yani_engine.core.mcp_authz import FastMcpServerConfig
+
+        base = FastMcpServerConfig.from_repo(repo_root)
+        return replace(
+            base,
+            transport=self.mcp_transport if self.mcp_transport is not None else base.transport,
+            host=self.mcp_host if self.mcp_host is not None else base.host,
+            port=self.mcp_port if self.mcp_port is not None else base.port,
+            socket_path=self.mcp_socket_path if self.mcp_socket_path is not None else base.socket_path,
+            expose_gated_execute=(
+                self.mcp_expose_gated_execute
+                if self.mcp_expose_gated_execute is not None
+                else base.expose_gated_execute
+            ),
+            workspace_allowlist=(
+                tuple(self.mcp_workspace_allowlist)
+                if self.mcp_workspace_allowlist is not None
+                else base.workspace_allowlist
+            ),
+            audit_in_sandbox=(
+                self.mcp_audit_in_sandbox
+                if self.mcp_audit_in_sandbox is not None
+                else base.audit_in_sandbox
+            ),
+        )
 
 
 # Global Singleton instance

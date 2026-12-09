@@ -6,12 +6,11 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "yani-skill" / "scripts"
@@ -155,3 +154,211 @@ def test_concurrent_16_processes_no_lost_seq(tmp_path):
     assert [e["seq"] for e in events] == list(range(1, 17))
     idx = journal.read_index(tmp_path)
     assert idx["sessions"]["S-conc"]["last_seq"] == 16
+
+
+def test_rebuild_index_keeps_session_active_after_task_completed_and_ignores_s_hook(tmp_path):
+    import journal  # type: ignore
+
+    journal.append_event(tmp_path, "S-multi-1", "session_start", {"host": "claude", "mode": "engine"})
+    journal.append_event(tmp_path, "S-multi-1", "task_started", {"task_id": "T-001"})
+    journal.append_event(tmp_path, "S-multi-1", "task_completed", {"task_id": "T-001"})
+    journal.append_event(tmp_path, "S-hook-ws", "hook_decision", {"decision": "allow"})
+
+    idx = journal.rebuild_index(tmp_path)
+    assert "S-multi-1" in idx["sessions"]
+    assert idx["sessions"]["S-multi-1"]["status"] == "active"
+    assert "S-hook-ws" not in idx["sessions"]
+
+    # Session-level completion still marks completed
+    journal.append_event(tmp_path, "S-multi-1", "session_completed", {})
+    idx2 = journal.rebuild_index(tmp_path)
+    assert idx2["sessions"]["S-multi-1"]["status"] == "completed"
+
+
+def test_referenced_blobs_protected_from_lru_eviction(tmp_path):
+    import journal  # type: ignore
+
+    ev = journal.append_event(
+        tmp_path,
+        "S-ref-1",
+        "pause",
+        {"large_evidence": "E" * 4096},
+        critical=True,
+    )
+    b_ref = ev["blob_sha256"]
+    blobs_dir = tmp_path / ".yani" / "journal" / "blobs"
+    ref_path = blobs_dir / f"{b_ref}.json"
+    assert ref_path.is_file()
+
+    b_orphan = journal.write_blob(tmp_path, {"orphan": "O" * 1000}, max_blob_bytes=10_000_000)
+    orphan_path = blobs_dir / f"{b_orphan}.json"
+    assert orphan_path.is_file()
+
+    # Make referenced blob OLDER than orphan, then trigger eviction with tight cap
+    old_t = time.time() - 100
+    os.utime(ref_path, (old_t, old_t))
+    b_new = journal.write_blob(tmp_path, {"new": "N" * 1000}, max_blob_bytes=ref_path.stat().st_size + 1200)
+    assert ref_path.is_file(), "Referenced blob in active/paused session must survive LRU eviction"
+    assert not orphan_path.exists(), "Unreferenced newer blob must be evicted before older referenced blob"
+    assert (blobs_dir / f"{b_new}.json").is_file()
+
+
+def test_detect_session_status_cross_host_heartbeat():
+    import datetime
+
+    import journal  # type: ignore
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stale_ts = (now - datetime.timedelta(seconds=600)).isoformat()
+    fresh_ts = (now - datetime.timedelta(seconds=30)).isoformat()
+
+    assert (
+        journal.detect_session_status(
+            {"status": "active", "hostname": "other-host.local", "pid": 999999, "last_ts": stale_ts},
+            heartbeat_seconds=300,
+        )
+        == "interrupted"
+    )
+    assert (
+        journal.detect_session_status(
+            {"status": "active", "hostname": "other-host.local", "pid": 999999, "last_ts": fresh_ts},
+            heartbeat_seconds=300,
+        )
+        == "active"
+    )
+    assert (
+        journal.detect_session_status(
+            {"status": "paused", "hostname": "other-host.local", "pid": 999999, "last_ts": stale_ts},
+            heartbeat_seconds=300,
+        )
+        == "paused"
+    )
+
+
+def test_journal_lock_nonblocking_raises_when_contended(tmp_path):
+    import journal  # type: ignore
+
+    journal.append_event(tmp_path, "S-lock", "session_start", {})
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time\n"
+                f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+                "import journal\n"
+                f"with journal.journal_lock({str(tmp_path)!r}):\n"
+                "    time.sleep(0.5)\n"
+            ),
+        ]
+    )
+    try:
+        # Wait briefly for child to acquire .lock
+        deadline = time.time() + 2.0
+        raised = False
+        while time.time() < deadline:
+            try:
+                journal.append_event(tmp_path, "S-lock", "hook_decision", {}, critical=False, nonblocking=True)
+                time.sleep(0.02)
+            except BlockingIOError:
+                raised = True
+                break
+        assert raised, "Expected BlockingIOError when journal lock is held by another process"
+    finally:
+        holder.wait(timeout=5)
+
+
+def test_append_event_tail_seq_matches_and_recovers_midline(tmp_path):
+    import journal  # type: ignore
+
+    for i in range(1, 26):
+        ev = journal.append_event(tmp_path, "S-tail", "allow", {"i": i}, critical=False)
+        assert ev["seq"] == i
+
+    jsonl_path = tmp_path / ".yani" / "journal" / "S-tail.jsonl"
+    with open(jsonl_path, "ab") as f:
+        f.write(b'{"schema_version":1,"seq":26,"corrupt')
+
+    ev26 = journal.append_event(tmp_path, "S-tail", "pause", {"next_scope": "ok"}, critical=True)
+    assert ev26["seq"] == 26
+    assert ev26["recovered_truncated_bytes"] > 0
+
+
+def test_default_heartbeat_is_900():
+    import journal  # type: ignore
+
+    assert journal.DEFAULT_HEARTBEAT_SECONDS == 900
+
+
+def test_detect_session_status_local_pid_reuse_staleness():
+    import socket
+    from datetime import datetime, timedelta, timezone
+
+    import journal  # type: ignore
+
+    host = socket.gethostname()
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=1000)).isoformat()
+    entry = {"status": "active", "pid": os.getpid(), "hostname": host, "last_ts": stale_ts}
+    assert journal.detect_session_status(entry) == "interrupted"
+
+    fresh_ts = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    entry_fresh = {"status": "active", "pid": os.getpid(), "hostname": host, "last_ts": fresh_ts}
+    assert journal.detect_session_status(entry_fresh) == "active"
+
+
+def test_referenced_blobs_public_and_cached(tmp_path, monkeypatch):
+    import journal  # type: ignore
+
+    jdir = tmp_path / ".yani" / "journal"
+    jdir.mkdir(parents=True)
+    log_path = jdir / "S-cache.jsonl"
+    log_path.write_text(json.dumps({"seq": 1, "blob_sha256": "abc123"}) + "\n", encoding="utf-8")
+
+    refs1 = journal.referenced_blobs(jdir)
+    assert refs1 == {"abc123.json"}
+    cache_path = jdir / ".blob_refs_cache.json"
+    assert cache_path.is_file()
+
+    def _fail_parse(_path):
+        raise AssertionError("_read_events_unlocked should not re-parse unchanged jsonl")
+
+    monkeypatch.setattr(journal, "_read_events_unlocked", _fail_parse)
+    refs2 = journal.referenced_blobs(jdir)
+    assert refs2 == {"abc123.json"}
+
+
+def test_evict_blobs_lru_warns_when_all_remaining_protected(tmp_path, capsys):
+    import journal  # type: ignore
+
+    blobs_dir = tmp_path / "blobs"
+    blobs_dir.mkdir(parents=True)
+    p1 = blobs_dir / "prot.json"
+    p1.write_bytes(b"x" * 100)
+
+    journal.evict_blobs_lru(blobs_dir, max_blob_bytes=10, protected={"prot.json"})
+    captured = capsys.readouterr()
+    assert p1.exists()
+    assert "warning" in captured.err.lower() or "protected" in captured.err.lower()
+
+
+def test_heartbeat_advances_staleness_clock(tmp_path):
+    import socket
+    from datetime import datetime, timedelta, timezone
+
+    import journal  # type: ignore
+
+    host = socket.gethostname()
+    journal.append_event(tmp_path, "S-hb-std", "session_start", {"pid": os.getpid(), "hostname": host}, critical=True)
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=1000)).isoformat()
+    journal.update_index(
+        tmp_path,
+        lambda idx: idx["sessions"]["S-hb-std"].update(
+            {"last_ts": stale_ts, "status": "active", "pid": os.getpid(), "hostname": host}
+        ),
+    )
+    stale_entry = journal.read_index(tmp_path)["sessions"]["S-hb-std"]
+    assert journal.detect_session_status(stale_entry) == "interrupted"
+
+    journal.append_event(tmp_path, "S-hb-std", "heartbeat", {"attempt": 1}, critical=False)
+    fresh_entry = journal.read_index(tmp_path)["sessions"]["S-hb-std"]
+    assert journal.detect_session_status(fresh_entry) == "active"

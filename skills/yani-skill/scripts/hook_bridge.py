@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,13 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _SCRIPTS_DIR.parent.parent.parent
+_ALLOWED_REL_SCRIPT_PREFIXES = (
+    "skills/yani-skill/scripts/",
+    "skills/generate-demo/scripts/",
+    "scripts/",
+)
+_EXECUTABLE_SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".rb", ".pl", ".ps1"}
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 try:
@@ -146,6 +154,42 @@ def _resolve_enforcement(cwd: Path) -> str:
     return "block"
 
 
+def load_safety_policy(repo_root: Path) -> dict[str, Any]:
+    """Load policies/yani-safety.toml (v1 or v2) with guarded tomllib (fail-closed)."""
+    policy_path = repo_root / "policies" / "yani-safety.toml"
+    if not policy_path.is_file():
+        return {}
+    if tomllib is None:
+        print(
+            f"[hook_bridge] tomllib unavailable (Python <3.11); cannot parse {policy_path}",
+            file=sys.stderr,
+        )
+        return {
+            "schema_version": "0.0",
+            "fail_closed": True,
+            "error": "python>=3.11 required",
+            "gate_policy": {},
+            "mcp_servers": {},
+            "mcp_security": {},
+            "span_budgets": {},
+            "plane_t": {},
+            "blast_radius": {},
+            "rule": [],
+        }
+    data = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+    return {
+        "schema_version": str(data.get("schema_version", "1.0")),
+        "fail_closed": False,
+        "gate_policy": dict(data.get("gate_policy", {})),
+        "mcp_servers": dict(data.get("mcp_servers", {})),
+        "mcp_security": dict(data.get("mcp_security", {})),
+        "span_budgets": dict(data.get("span_budgets", {})),
+        "plane_t": dict(data.get("plane_t", {})),
+        "blast_radius": dict(data.get("blast_radius", {})),
+        "rule": list(data.get("rule", [])),
+    }
+
+
 def _allow(host: str, reason: str | None = None, extra: dict[str, Any] | None = None) -> int:
     if host == "gemini":
         out: dict[str, Any] = {"decision": "allow"}
@@ -197,7 +241,9 @@ def _journal_record(
             or os.environ.get("YANI_SESSION_ID", "").strip()
             or f"S-hook-{cwd.name or 'ws'}"
         )
-        journal.append_event(cwd, sid, event, data, critical=critical)
+        journal.append_event(cwd, sid, event, data, critical=critical, nonblocking=True)
+    except BlockingIOError:
+        print("[hook_bridge:journal] lock contended; skipping best-effort write", file=sys.stderr)
     except Exception as exc:
         print(f"[hook_bridge:journal] best-effort write failed: {exc}", file=sys.stderr)
 
@@ -208,7 +254,11 @@ def _is_bootstrap_path(rel_posix: str) -> bool:
         norm = norm[2:]
     if norm in {"plan.json", "memory.md", "memory.md.lock"}:
         return True
-    return norm.startswith(".yani/") or norm.startswith("knowledge/")
+    if norm.startswith(".yani/") or norm.startswith("knowledge/"):
+        if Path(norm).suffix.lower() in _EXECUTABLE_SCRIPT_SUFFIXES:
+            return False
+        return True
+    return False
 
 
 def _normalize_rel_path(cwd: Path, raw_path: str) -> str | None:
@@ -282,6 +332,28 @@ def _is_orchestrator_proxy_cmd(tokens: list[str]) -> bool:
     return False
 
 
+def _is_trusted_recon_script(script_arg: str) -> bool:
+    p = Path(script_arg)
+    if p.name not in SAFE_RECON_SCRIPTS:
+        return False
+    try:
+        resolved = p.resolve()
+        for trusted_root in (_SCRIPTS_DIR.parent.parent.resolve(), (_PLUGIN_ROOT / "scripts").resolve()):
+            if resolved.is_relative_to(trusted_root):
+                return True
+    except OSError:
+        pass
+    if not p.is_absolute() and ".." not in p.parts:
+        norm = p.as_posix()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return any(
+            norm.startswith(prefix) and norm == f"{prefix}{p.name}"
+            for prefix in _ALLOWED_REL_SCRIPT_PREFIXES
+        )
+    return False
+
+
 def _is_safe_recon_command(tokens: list[str]) -> bool:
     if not tokens:
         return True
@@ -296,10 +368,11 @@ def _is_safe_recon_command(tokens: list[str]) -> bool:
 
     if head == "git":
         rest = tokens[1:]
-        # Skip global flags like -C <dir> or --no-pager
         i = 0
         while i < len(rest) and rest[i].startswith("-"):
-            if rest[i] in {"-C", "-c", "--git-dir", "--work-tree"}:
+            if rest[i] in {"-c", "--config-env"} or rest[i].startswith(("-c", "--config-env=")):
+                return False
+            if rest[i] in {"-C", "--git-dir", "--work-tree"}:
                 i += 2
             else:
                 i += 1
@@ -307,6 +380,8 @@ def _is_safe_recon_command(tokens: list[str]) -> bool:
             return True
         sub = rest[i]
         sub_args = rest[i + 1 :]
+        if any(a == "--output" or a.startswith("--output=") for a in sub_args):
+            return False
         if sub in SAFE_RECON_GIT_SUBCOMMANDS:
             return True
         if sub == "branch":
@@ -349,7 +424,7 @@ def _is_safe_recon_command(tokens: list[str]) -> bool:
         if rest[0] == "-m":
             return len(rest) >= 2 and rest[1] == "pytest"
         script_arg = next((a for a in rest if not a.startswith("-")), None)
-        if script_arg and Path(script_arg).name in SAFE_RECON_SCRIPTS:
+        if script_arg and _is_trusted_recon_script(script_arg):
             return True
         return False
 
@@ -368,7 +443,7 @@ def _git_dirty_files(cwd: Path) -> set[str] | None:
 
     changed: set[str] = set()
     st = subprocess.run(
-        ["git", "-C", str(cwd), "status", "--porcelain", "-uall"],
+        ["git", "-c", "core.quotepath=false", "-C", str(cwd), "status", "--porcelain", "-uall"],
         capture_output=True,
         text=True,
         timeout=8,
@@ -389,7 +464,7 @@ def _git_dirty_files(cwd: Path) -> set[str] | None:
                     changed.add(p)
 
     diff = subprocess.run(
-        ["git", "-C", str(cwd), "diff", "--name-only", "HEAD"],
+        ["git", "-c", "core.quotepath=false", "-C", str(cwd), "diff", "--name-only", "HEAD"],
         capture_output=True,
         text=True,
         timeout=8,
@@ -423,6 +498,185 @@ def _handle_session_start(host: str, cwd: Path) -> int:
     return _allow(host, extra=extra)
 
 
+def _bounded_gate_json(payload: dict[str, Any], max_chars: int = 1200) -> str:
+    """Serialize valid JSON strictly <= max_chars without mid-string slicing."""
+    rendered = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if len(rendered) <= max_chars:
+        return rendered
+    slim = dict(payload)
+    if "reason" in slim and isinstance(slim["reason"], str):
+        slim["reason"] = slim["reason"][:160]
+    rendered = json.dumps(slim, separators=(",", ":"), ensure_ascii=False)
+    if len(rendered) <= max_chars:
+        return rendered
+    return json.dumps(
+        {"gate": payload.get("gate", "socket_preinstall"), "status": payload.get("status", "failed")},
+        separators=(",", ":"),
+    )
+
+
+def _normalize_pkg_name(ecosystem: str, spec: str) -> str:
+    """Strip version specifiers and PEP 508 extras while preserving npm @scope/name."""
+    if ecosystem == "npm" and spec.startswith("@"):
+        at_idx = spec.find("@", 1)
+        return spec[:at_idx] if at_idx != -1 else spec
+    base = re.split(r"[=<>!~@]", spec, maxsplit=1)[0] or spec
+    return base.split("[", 1)[0] or base
+
+
+def _extract_install_packages(cmd: str) -> tuple[str | None, list[str], bool]:
+    """Return (ecosystem, package_specs, parse_ok) if cmd is a package install command."""
+    try:
+        tokens = _strip_env_and_rtk(shlex.split(cmd))
+    except ValueError:
+        if any(kw in cmd for kw in ("pip install", "uv add", "uv pip install", "npm install", "npm i ", "pnpm add")):
+            return "unknown", [], False
+        return None, [], True
+
+    if len(tokens) < 2:
+        return None, [], True
+
+    head = (tokens[0], tokens[1])
+    ecosystem: str | None = None
+    rest = tokens[2:]
+    if head in {("pip", "install"), ("pip3", "install"), ("uv", "add")}:
+        ecosystem = "pypi"
+    elif len(tokens) >= 3 and tokens[:3] == ["uv", "pip", "install"]:
+        ecosystem = "pypi"
+        rest = tokens[3:]
+    elif head in {("npm", "install"), ("npm", "i"), ("pnpm", "add")}:
+        ecosystem = "npm"
+    elif len(tokens) >= 4 and tokens[0].startswith("python") and tokens[1:4] == ["-m", "pip", "install"]:
+        ecosystem = "pypi"
+        rest = tokens[4:]
+
+    if ecosystem is None:
+        return None, [], True
+
+    pkgs: list[str] = []
+    has_manifest_or_editable = False
+    skip_next = False
+    for tok in rest:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in {"-r", "--requirement", "-c", "--constraint", "-e", "--editable"}:
+            has_manifest_or_editable = True
+            skip_next = True
+            continue
+        if tok == "--index-url":
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        pkgs.append(tok)
+
+    # Bare `npm install` / `pnpm add` or explicit `-r`/`-e` manifest installs are valid without direct pkg specs
+    is_valid = len(pkgs) > 0 or has_manifest_or_editable or (ecosystem == "npm" and len(rest) == 0)
+    return ecosystem, pkgs, is_valid
+
+
+def check_socket_preinstall(
+    cwd: Path,
+    cmd: str,
+    *,
+    score_fn: Any = None,
+) -> tuple[bool, str, str]:
+    """Credential-aware Socket supply-chain pre-install gate (C4)."""
+    ecosystem, pkgs, parse_ok = _extract_install_packages(cmd)
+    if ecosystem is None:
+        return False, "not_install", ""
+
+    policy = load_safety_policy(cwd)
+    if policy.get("fail_closed"):
+        msg = _bounded_gate_json(
+            {"gate": "socket_preinstall", "status": "failed", "reason": policy.get("error", "python>=3.11 required")}
+        )
+        return True, "failed", msg
+
+    sock_cfg = policy.get("gate_policy", {}).get("gates", {}).get("socket_preinstall", {})
+    if sock_cfg.get("enabled") is False:
+        return False, "skipped_policy", ""
+
+    min_score = float(sock_cfg.get("min_supply_chain_score", 0.65))
+    block_missing_creds = bool(sock_cfg.get("block_on_missing_credentials", False))
+    block_missing_tool = bool(sock_cfg.get("block_on_missing_tool", False))
+
+    has_creds = bool(
+        os.environ.get("SOCKET_SECURITY_API_KEY") or os.environ.get("SOCKET_API_KEY")
+    )
+    if score_fn is None and not has_creds:
+        if block_missing_creds:
+            msg = _bounded_gate_json(
+                {"gate": "socket_preinstall", "status": "failed", "reason": "missing Socket API credentials"}
+            )
+            return True, "failed", msg
+        return False, "skipped_policy", "socket_preinstall skipped_policy: missing credentials"
+
+    if score_fn is None and shutil.which("socket") is None:
+        if block_missing_tool:
+            msg = _bounded_gate_json(
+                {"gate": "socket_preinstall", "status": "skipped_missing_tool", "reason": "socket CLI missing"}
+            )
+            return True, "skipped_missing_tool", msg
+        return False, "skipped_missing_tool", "socket_preinstall skipped_missing_tool: socket CLI missing"
+
+    if not parse_ok:
+        msg = _bounded_gate_json(
+            {"gate": "socket_preinstall", "status": "failed", "reason": "unparseable package install command"}
+        )
+        return True, "failed", msg
+
+    if not pkgs:
+        return False, "passed", ""
+
+    for pkg in pkgs:
+        clean_pkg = _normalize_pkg_name(ecosystem, pkg)
+        if score_fn is not None:
+            score = float(score_fn(ecosystem, clean_pkg))
+        else:
+            try:
+                proc = subprocess.run(
+                    ["socket", "package", "score", ecosystem, clean_pkg, "--json"],
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    msg = _bounded_gate_json(
+                        {
+                            "gate": "socket_preinstall",
+                            "status": "failed",
+                            "reason": f"socket CLI exited {proc.returncode}: {proc.stderr.strip()[:120]}",
+                        }
+                    )
+                    return True, "failed", msg
+                data = json.loads(proc.stdout) if proc.stdout.strip() else {}
+                score = float(data.get("score", 0.0))
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+                msg = _bounded_gate_json(
+                    {"gate": "socket_preinstall", "status": "failed", "reason": f"socket query failed: {exc}"}
+                )
+                return True, "failed", msg
+
+        if score < min_score:
+            msg = _bounded_gate_json(
+                {
+                    "gate": "socket_preinstall",
+                    "status": "failed",
+                    "blocking": True,
+                    "package": clean_pkg,
+                    "score": score,
+                    "min_score": min_score,
+                }
+            )
+            return True, "failed", msg
+
+    return False, "passed", ""
+
+
 def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, Any]) -> int:
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input")
@@ -450,6 +704,7 @@ def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, 
     if tool_name in WRITE_TOOLS:
         raw_path = (
             tool_input.get("file_path")
+            or tool_input.get("notebook_path")
             or tool_input.get("path")
             or tool_input.get("target_file")
             or ""
@@ -476,6 +731,17 @@ def _handle_pre_edit(host: str, enforcement: str, cwd: Path, payload: dict[str, 
             return _ok()
         if _is_destructive_command(cmd):
             return _deny(f"Blocked destructive shell command: '{cmd}'")
+
+        sock_blocked, sock_status, sock_msg = check_socket_preinstall(cwd, cmd)
+        if sock_blocked:
+            return _deny(sock_msg)
+        if sock_status in {"skipped_policy", "skipped_missing_tool"} and sock_msg:
+            _journal_record(
+                cwd,
+                "hook_decision",
+                {"host": host, "event": "socket_preinstall", "status": sock_status, "note": sock_msg},
+                critical=False,
+            )
 
         has_compound = any(tok in cmd for tok in FORBIDDEN_COMPOUND_TOKENS)
         if not has_compound:

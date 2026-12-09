@@ -24,4 +24,6 @@ description = "Global allowlist"
 paths = [
   '''.env.example''',
   '''\.gitleaks\.toml''',
+  '''(^|/)\.yani(/|$)''',
+  '''(^|/)\.git(/|$)''',
 ]

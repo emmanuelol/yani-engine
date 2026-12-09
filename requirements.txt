@@ -2,6 +2,7 @@
 google-genai>=2.8.0
 anthropic>=0.40.0
 mcp>=1.27.2
+fastmcp==3.4.2
 pydantic>=2.0.0
 pydantic-settings>=2.0.0
 python-dotenv>=1.2.2
@@ -13,8 +14,10 @@ structlog>=24.1.0
 opentelemetry-api>=1.20.0
 opentelemetry-sdk>=1.20.0
 opentelemetry-exporter-otlp-proto-http>=1.20.0
+ast-grep-py==0.51.3
 
 # Test & Validation Extras (synced with pyproject.toml [project.optional-dependencies].test)
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
 pyyaml>=6.0
+ruff>=0.4.0

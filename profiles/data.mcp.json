@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "postgres": {
+      "command": "npx",
+      "args": [
+        "--package=@modelcontextprotocol/server-postgres@0.6.2",
+        "mcp-server-postgres",
+        "--readonly"
+      ],
+      "defer_loading": true
+    }
+  }
+}
