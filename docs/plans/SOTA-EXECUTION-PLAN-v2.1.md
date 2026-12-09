@@ -13,8 +13,8 @@
 | **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Done | `4 / 4` |
 | **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Done | `6 / 6` |
 | **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Done | `4 / 4` |
-| **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Not Started | `0 / 4` |
-| **Total** | | **T1–T35** | **89%** | **`31 / 35`** |
+| **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Done | `4 / 4` |
+| **Total** | | **T1–T35** | **100%** | **`35 / 35`** |
 
 ### Quick Checklist
 
@@ -55,10 +55,10 @@
   - [x] Task 30: Add CI Supply-Chain Job & Measured Schema Budget Gate
   - [x] Task 31: Add Headless Docker MCP Gateway Profile & Update Architecture Docs
 - **Phase 5:**
-  - [ ] Task 32: Implement Transport Guard, `AuthzMiddleware` & Transport/Authz Tests
-  - [ ] Task 33: Register Facade Tools, Sandbox-Routed Audit, CLI Entrypoint & Tool Tests
-  - [ ] Task 34: Complete Concurrency, Isolation & Gated-Execute Security Suite
-  - [ ] Task 35: Finalize Documentation, Release Parity & Full-Suite Gate
+  - [x] Task 32: Implement Transport Guard, `AuthzMiddleware` & Transport/Authz Tests
+  - [x] Task 33: Register Facade Tools, Sandbox-Routed Audit, CLI Entrypoint & Tool Tests
+  - [x] Task 34: Complete Concurrency, Isolation & Gated-Execute Security Suite
+  - [x] Task 35: Finalize Documentation, Release Parity & Full-Suite Gate
 
 ---
 
@@ -454,7 +454,7 @@ Phase 5 exposes `yani_engine/mcp_server.py` (FastMCP) on top of the modules hard
 
 ### (C) Execution Action Plan
 
-### - [ ] Task 32: Implement Transport Guard, `AuthzMiddleware` & Transport/Authz Tests
+### - [x] Task 32: Implement Transport Guard, `AuthzMiddleware` & Transport/Authz Tests
 
 * **Target File:** `yani_engine/mcp_server.py`, `pyproject.toml`, `requirements.txt`, `tests/test_mcp_server.py`
 * **Location:** New `mcp_server.py` startup & middleware; pinned `fastmcp` in dependency files; new `tests/test_mcp_server.py` (`test_transport_*`, `test_authz_*`)
@@ -462,7 +462,7 @@ Phase 5 exposes `yani_engine/mcp_server.py` (FastMCP) on top of the modules hard
 * **Definition of Done (DoD):** `0.0.0.0` aborts startup, socket mode is `0600` with no race window, traversal/quota/authz tests pass, and `check_deps_parity.py` succeeds.
 * **Validation Method:** `docker build -f Dockerfile.test -t yani-test . && docker run --rm --network=none yani-test sh -c "python3 scripts/check_deps_parity.py && pytest tests/test_mcp_server.py -k 'transport or authz' -v"`
 
-### - [ ] Task 33: Register Facade Tools, Sandbox-Routed Audit, CLI Entrypoint & Tool Tests
+### - [x] Task 33: Register Facade Tools, Sandbox-Routed Audit, CLI Entrypoint & Tool Tests
 
 * **Target File:** `yani_engine/mcp_server.py`, `yani_engine/cli/main.py`, `tests/test_mcp_server.py`
 * **Location:** Tool registrations in `mcp_server.py`; `serve-mcp` subcommand in `cli/main.py`; append `test_tools_*` cases to `tests/test_mcp_server.py`
@@ -470,7 +470,7 @@ Phase 5 exposes `yani_engine/mcp_server.py` (FastMCP) on top of the modules hard
 * **Definition of Done (DoD):** Default exposes exactly 4 tools, opt-in exposes 5, total facade schema ≤1,200 tokens, and toolchain-less hosts fail fast at startup.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_mcp_server.py -k tools -v`
 
-### - [ ] Task 34: Complete Concurrency, Isolation & Gated-Execute Security Suite
+### - [x] Task 34: Complete Concurrency, Isolation & Gated-Execute Security Suite
 
 * **Target File:** `tests/test_mcp_server.py`
 * **Location:** Append concurrency and end-to-end security tests to `tests/test_mcp_server.py`
@@ -478,7 +478,7 @@ Phase 5 exposes `yani_engine/mcp_server.py` (FastMCP) on top of the modules hard
 * **Definition of Done (DoD):** All security, isolation, and payload-cap assertions pass under `--network=none` with zero skipped cases.
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_mcp_server.py -v`
 
-### - [ ] Task 35: Finalize Documentation, Release Parity & Full-Suite Gate
+### - [x] Task 35: Finalize Documentation, Release Parity & Full-Suite Gate
 
 * **Target File:** `README.md`, `ROADMAP.md`, `claude-plugin/` (via `scripts/build_claude_bundle.py`)
 * **Location:** Architecture/feature tables in `README.md` and `ROADMAP.md`; bundle sync

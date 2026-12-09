@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Repository hygiene, binary exclusion, and docs numbering/link tests."""
 
 from __future__ import annotations
@@ -86,3 +87,36 @@ def test_gateway_profile_and_architecture_docs_synced():
         assert token in arch_doc, f"Missing {token} in docs/05-architecture.md"
     for forbidden in ("Plane D", "Plane O", "Plane E"):
         assert forbidden not in arch_doc, f"Contradictory plane {forbidden} in docs/05-architecture.md"
+
+
+def test_readme_and_roadmap_document_phase5_and_four_planes():
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "Plane A",
+        "Plane B",
+        "Plane C",
+        "Plane T",
+        "GateStatus",
+        "skipped_missing_tool",
+        "skipped_policy",
+        "8000",
+        "48000",
+        "1200",
+        "yani-mcp",
+        "AuthzMiddleware",
+        "yani serve-mcp",
+        "yani_gated_execute",
+    ):
+        assert token in readme, f"Missing '{token}' in README.md"
+
+    roadmap = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+    assert "35 / 35" in roadmap
+    assert "Phases 0–5 Done" in roadmap or "Phases 0-5 Done" in roadmap
+
+    sota_plan = (REPO_ROOT / "docs" / "plans" / "SOTA-EXECUTION-PLAN-v2.1.md").read_text(encoding="utf-8")
+    assert "`35 / 35`" in sota_plan
+    assert "- [ ] Task 32" not in sota_plan
+    assert "- [ ] Task 33" not in sota_plan
+    assert "- [ ] Task 34" not in sota_plan
+    assert "- [ ] Task 35" not in sota_plan
+

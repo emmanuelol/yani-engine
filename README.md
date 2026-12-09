@@ -3,7 +3,7 @@
 **The Production-Grade Safety Harness for Autonomous AI Coding Agents.**
 
 [![Tests](https://img.shields.io/badge/tests-203%20passed-success.svg)](tests/)
-[![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
 [![Sandbox](https://img.shields.io/badge/sandbox-Zero--Trust%20Docker-orange.svg)](Dockerfile)
 [![Observability](https://img.shields.io/badge/telemetry-OpenTelemetry%20%7C%20OTLP-purple.svg)](yani_engine/core/telemetry.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -228,7 +228,26 @@ sequenceDiagram
 * **/yani-engine report**: Summarizes CodeGraph impact, token usage, and completed waves.
 * **/yani-engine update-docs**: Synchronizes repository documentation with codebase state.
 * **/yani-engine status**: Displays task registry state and CodeGraph health.
+* **/yani-engine serve-mcp (`yani serve-mcp`)**: Starts the `yani-mcp` FastMCP read/verify facade without requiring LLM API keys.
 * **/yani-skill**: Lite Mode fast-path planner using historical git co-change and diff audits.
+
+---
+
+## 🧭 Four-Plane Governance, `GateStatus`, Plane-T & `yani-mcp`
+
+Per [ADR-004](docs/adrs/ADR-004-four-plane-mcp-and-token-budgets.md), all execution is partitioned into four orthogonal planes governed by [policies/yani-safety.toml](policies/yani-safety.toml):
+
+| Plane | Scope | Key Controls & Budgets |
+| :--- | :--- | :--- |
+| **Plane A** | Repo Knowledge & Docs | `context7`, `deepwiki` (`fail_open`, `allow_private_repo_queries = false`), pinned profiles + `.mcp.hashes.json` |
+| **Plane B** | AST + LSP Consensus | `codegraph` + `mcp_language_server` (read-only 4-tool whitelist), `SymbolRef` union `<= 20` symbols, 1-hop/export-escalated diagnostics (`30000ms`) |
+| **Plane C** | Deterministic Gates | Stdlib `_gate_core.py` (`gitleaks`, `semgrep`, `trivy`, `ast_grep_policy`), 4-state `GateStatus` (`passed`, `failed`, `skipped_missing_tool`, `skipped_policy`), bounded digest `<= 1200` chars |
+| **Plane T** | Token & Cache Engine | Static byte-stable prefix, `1h` Brain cache TTL, `4096` Gemini min cache tokens, `8000` worker context max, `48000` wave input ceiling, `1200` lite stdout max, $O(1)$ fresh wave workers & `ast-grep-py` `mechanical_rewrite` |
+
+### `yani-mcp` FastMCP Facade & `AuthzMiddleware`
+* **Transport Guard**: Refuses (`sys.exit(1)`) any bind other than `stdio`, Unix domain socket (`~/.yani/mcp.sock`, `os.umask` before bind with `0600` mode), or `127.0.0.1`.
+* **`AuthzMiddleware`**: Constant-time `hmac.compare_digest` bearer authentication, `Path.resolve()` strict containment in `workspace_allowlist`, sliding-window `30` RPM and `250000` hourly token quotas, per-workspace `MultiLoopAsyncLock`, and isolated `<resolved_workspace>/.yani/journal.jsonl` audit logs.
+* **Facade Surface**: Exposes 4 read/verify tools by default (`yani_blast_radius` `<= 800` chars, `yani_validate_plan`, `yani_diff_audit` `<= 1200` chars, `yani_journal_status`); `yani_gated_execute` is registered strictly when `fastmcp_server.expose_gated_execute = true` and rolls back mutations cleanly if any Plane-C gate or diagnostics sweep fails.
 
 ---
 
