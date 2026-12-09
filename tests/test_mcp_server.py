@@ -875,10 +875,13 @@ async def test_journal_resilience_and_live_unix_socket_serving_authz(tmp_path: P
         bearer_token="live-secret-tok",
     )
 
-    with patch(
-        "yani_engine.mcp_server.connect_plane_b_sessions",
-        new_callable=AsyncMock,
-        return_value={},
+    with (
+        patch(
+            "yani_engine.mcp_server.connect_plane_b_sessions",
+            new_callable=AsyncMock,
+            return_value={},
+        ),
+        patch("yani_engine.mcp_server.validate_audit_toolchain_or_exit", return_value=None),
     ):
         srv_task = asyncio.create_task(run_mcp_server_async(cfg, repo_root=ws))
         try:
@@ -1093,10 +1096,13 @@ async def test_authz_per_session_quota_isolation_under_shared_bearer(tmp_path: P
 
         return _build
 
-    with patch(
-        "yani_engine.mcp_server.connect_plane_b_sessions",
-        new_callable=AsyncMock,
-        return_value={},
+    with (
+        patch(
+            "yani_engine.mcp_server.connect_plane_b_sessions",
+            new_callable=AsyncMock,
+            return_value={},
+        ),
+        patch("yani_engine.mcp_server.validate_audit_toolchain_or_exit", return_value=None),
     ):
         srv_task = asyncio.create_task(run_mcp_server_async(cfg, repo_root=ws))
         try:
