@@ -1131,3 +1131,74 @@ async def test_authz_per_session_quota_isolation_under_shared_bearer(tmp_path: P
         finally:
             srv_task.cancel()
             await asyncio.gather(srv_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_diff_audit_and_gated_execute_audit_mode_verdict_parity(tmp_path: Path):
+    from yani_engine.core._gate_core import run_plane_c_gates
+    from yani_engine.mcp_server import (
+        FastMcpServerConfig,
+        _default_sandbox_audit,
+        create_mcp_server,
+    )
+
+    ws = tmp_path / "ws"
+    _init_git_workspace(ws)
+    fake_secret = "AIza" + "SyDummySecretValueForTesting1234567"
+    (ws / "dirty.py").write_text(f'API_KEY = "{fake_secret}"\n', encoding="utf-8")
+
+    # 1. _default_sandbox_audit passes gitleaks_mode='dir' to keep sandbox verdict identical
+    seen_scripts: list[str] = []
+
+    def _fake_subproc(cmd, **kwargs):
+        seen_scripts.append(cmd[-1])
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps([{"gate": "gitleaks", "status": "passed", "blocking": False, "finding_count": 0}]) + "\n",
+            stderr="",
+        )
+
+    with patch("yani_engine.mcp_server.subprocess.run", side_effect=_fake_subproc):
+        await _default_sandbox_audit(ws, ["dirty.py"])
+    assert "gitleaks_mode='dir'" in seen_scripts[0]
+
+    # 2. Both yani_diff_audit and yani_gated_execute pass gitleaks_mode='dir' and yield matching verdicts
+    seen_modes: list[object] = []
+
+    def _spy_gates(repo_root: Path, **kwargs):
+        seen_modes.append(kwargs.get("gitleaks_mode"))
+        return run_plane_c_gates(repo_root, **kwargs)
+
+    cfg = FastMcpServerConfig(
+        workspace_allowlist=(str(ws),),
+        bearer_token="tok-parity",
+        expose_gated_execute=True,
+        audit_in_sandbox=False,
+    )
+    srv = create_mcp_server(cfg, lsp_enabled=False)
+
+    with patch("yani_engine.mcp_server.run_plane_c_gates", side_effect=_spy_gates):
+        async with Client(srv) as client:
+            da_res = await client.call_tool(
+                "yani_diff_audit",
+                {"workspace": str(ws), "files": ["dirty.py"]},
+                meta=_auth_meta("tok-parity"),
+            )
+            ge_res = await client.call_tool(
+                "yani_gated_execute",
+                {
+                    "workspace": str(ws),
+                    "target_file": "dirty.py",
+                    "new_content": f'API_KEY = "{fake_secret}"\n',
+                },
+                meta=_auth_meta("tok-parity"),
+            )
+
+    assert seen_modes == ["dir", "dir"]
+    da_json = json.loads(da_res.content[0].text)
+    ge_json = json.loads(ge_res.content[0].text)
+    assert da_json["ok"] is False and da_json["blocking"] is True
+    assert ge_json["ok"] is False and ge_json["blocked"] is True
+    ge_digest = json.loads(ge_json["digest"])
+    assert [g["gate"] for g in da_json["gates"]] == [g["gate"] for g in ge_digest["gates"]]
+    assert [g["status"] for g in da_json["gates"]] == [g["status"] for g in ge_digest["gates"]]

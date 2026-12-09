@@ -283,7 +283,7 @@ async def _default_sandbox_audit(resolved_ws: Path, files: list[str] | None) -> 
         "import json, sys; from pathlib import Path; "
         "sys.path.insert(0, '/tmp'); "
         "import _gate_core as gc; "
-        f"res = gc.run_plane_c_gates(Path('/workspace'), files={files_arg}); "
+        f"res = gc.run_plane_c_gates(Path('/workspace'), files={files_arg}, gitleaks_mode='dir'); "
         "print(json.dumps(gc.results_to_dicts(res)))"
     )
     try:
@@ -485,7 +485,12 @@ def create_mcp_server(
         if cfg.audit_in_sandbox:
             results = await audit_runner(ws, scoped)
         else:
-            results = await asyncio.to_thread(run_plane_c_gates, ws, files=scoped)
+            results = await asyncio.to_thread(
+                run_plane_c_gates,
+                ws,
+                files=scoped,
+                gitleaks_mode="dir",
+            )
         return format_bounded_digest(results, max_chars=MAX_FACADE_CHARS)
 
     @server.tool
