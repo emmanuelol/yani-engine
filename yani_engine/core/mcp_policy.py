@@ -264,7 +264,7 @@ class McpPolicyGuard:
         schema_hash = compute_tool_schema_hash(tools, env)
 
         lock_key = f"{profile}:{server}"
-        expected = self._lockfile_hashes.get(lock_key) or self._lockfile_hashes.get(server)
+        expected = self._lockfile_hashes.get(lock_key)
         if expected is None:
             if self._require_lockfile_pin and policy.fail_mode == FailMode.FAIL_CLOSED:
                 raise RuntimeSchemaPinError(
