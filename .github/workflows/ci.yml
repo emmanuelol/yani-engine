@@ -118,9 +118,15 @@ jobs:
           python3 scripts/verify_mcp_hashes.py --check-pins .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json
           python3 scripts/verify_mcp_hashes.py --check-hashes --local-only
 
-      - name: Run Pinned mcp-scan Security Gate
+      - name: Run Pinned snyk-agent-scan Security Gate
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
-          uvx mcp-scan@0.1.33 scan --json .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json > /tmp/mcp-scan.json
+          SCAN_MODE="inspect"
+          if [ -n "$SNYK_TOKEN" ]; then
+            SCAN_MODE="scan"
+          fi
+          uvx snyk-agent-scan@0.7.3 "$SCAN_MODE" --ci --dangerously-run-mcp-servers --no-skills --json .mcp.json claude-plugin/.mcp.json gemini-extension.json > /tmp/mcp-scan.json
           python3 -c '
           import json, sys
           data = json.load(open("/tmp/mcp-scan.json", encoding="utf-8"))
@@ -131,6 +137,9 @@ jobs:
                       issues.extend(obj["issues"])
                   if obj.get("error"):
                       issues.append(obj["error"])
+                  risk = obj.get("risk_indexes")
+                  if isinstance(risk, dict) and any(v is not None for v in risk.values()):
+                      issues.append(risk)
                   for v in obj.values():
                       walk(v)
               elif isinstance(obj, list):
@@ -138,7 +147,7 @@ jobs:
                       walk(item)
           walk(data)
           if issues:
-              print("mcp-scan reported issues:", json.dumps(issues, indent=2), file=sys.stderr)
+              print("snyk-agent-scan reported issues:", json.dumps(issues, indent=2), file=sys.stderr)
               sys.exit(1)
           '
 

@@ -177,7 +177,8 @@ def test_ci_workflow_has_mcp_supply_chain_job():
     )
     assert "scripts/verify_mcp_hashes.py --check-hashes --local-only" in ci_text
     assert "codegraph init -y --local-only" in ci_text
-    assert "uvx mcp-scan@0.1.33 scan --json" in ci_text
+    assert "uvx snyk-agent-scan@0.7.3" in ci_text
+    assert "--dangerously-run-mcp-servers" in ci_text
     assert "def walk(" in ci_text
 
 
