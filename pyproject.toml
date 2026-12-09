@@ -1,6 +1,6 @@
 [project]
 name = "yani-engine"
-version = "1.0.0"
+version = "1.0.1"
 description = "yani-engine Agentic Harness 🐩"
 readme = "README.md"
 license = "MIT"

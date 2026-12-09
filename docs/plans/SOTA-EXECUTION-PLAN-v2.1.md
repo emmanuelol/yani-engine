@@ -10,11 +10,12 @@
 |---|---|---|---|---|
 | **Phase 0** | Four-Plane ADR, Unified Policy Contract & Runtime MCP Guard | T1–T9 | Done | `9 / 9` |
 | **Phase 1** | Container Toolchain & Plane-C Dual-Mode Deterministic Gates | T10–T17 | Done | `8 / 8` |
-| **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Done | `4 / 4` |
+| **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Done (engine parity completed in T36–T40) | `4 / 4` |
 | **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Done | `6 / 6` |
-| **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Done | `4 / 4` |
+| **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Done (static hardening completed in T36–T44) | `4 / 4` |
 | **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Done | `4 / 4` |
-| **Total** | | **T1–T35** | **100%** | **`35 / 35`** |
+| **Phase 5 Remediation** | Engine Parity, Supply-Chain Lockfile & Release Hardening | T36–T46 | Done | `11 / 11` |
+| **Total** | | **T1–T46** | **100%** | **`46 / 46`** |
 
 ### Quick Checklist
 
@@ -59,6 +60,18 @@
   - [x] Task 33: Register Facade Tools, Sandbox-Routed Audit, CLI Entrypoint & Tool Tests
   - [x] Task 34: Complete Concurrency, Isolation & Gated-Execute Security Suite
   - [x] Task 35: Finalize Documentation, Release Parity & Full-Suite Gate
+- **Phase 5 Remediation & Release Hardening (`T36–T46`):**
+  - [x] Task 36: Unify Engine MCP Connector on the Pinned Plane-B Path
+  - [x] Task 37: Enforce Per-Call Circuit Breaker & Unify `fail_closed` Timeout Semantics
+  - [x] Task 38: Pin Planner Impact CLI & Remove Silent Fail-Open
+  - [x] Task 39: Require LSP Schema Pin (Remove Relaxed Guard)
+  - [x] Task 40: Remove Bare-Server Lockfile Fallback
+  - [x] Task 41: Engine-Path Plane-B Integration & Bounded Tail-Read Tests
+  - [x] Task 42: Exclude `.yani` from Gitleaks Scan & Scope Offloaded Artifact
+  - [x] Task 43: Replace CI Dynamic `snyk-agent-scan` Step with Static Zero-Execution Poisoning Gate
+  - [x] Task 44: Resync `uv.lock` & Add CI `uv lock --check`
+  - [x] Task 45: Per-Client Quota Identity & Document `stdio` Authz Boundary
+  - [x] Task 46: Reconcile Plan Tracker, Docs & Release Version (`1.0.1`)
 
 ---
 
@@ -290,7 +303,7 @@ Phase 2 upgrades `yani_engine/core/planner.py` from AST-only blast-radius estima
 * **Target File:** `Dockerfile`, `Dockerfile.test`, `profiles/lsp.mcp.json`
 * **Location:** Binary installation layer in both Dockerfiles; new `profiles/lsp.mcp.json`
 * **Required Action:** Install pinned `mcp-language-server` (Go binary, BSD-3-Clause) and pinned `basedpyright-langserver` (or `pyright-langserver`) into both `Dockerfile` and `Dockerfile.test`. Create `profiles/lsp.mcp.json` launching `mcp-language-server --workspace <WORKTREE_PATH> --lsp basedpyright-langserver -- --stdio`, bound to the 4-tool read-only whitelist (`definition`, `references`, `hover`, `diagnostics`).
-* **Definition of Done (DoD):** Both binaries resolve on `PATH` inside `yani-test`, `profiles/lsp.mcp.json` validates against `McpPolicyGuard`, and `edit_file`/`rename_symbol` raise `PermissionError`.
+* **Definition of Done (DoD):** Both binaries resolve on `PATH` inside `yani-test`, `profiles/lsp.mcp.json` validates against `McpPolicyGuard`, and `edit_file`/`rename_symbol` raise `PermissionError`. *(Engine runtime LSP connector parity finalized in T36–T40.)*
 * **Validation Method:** `docker build -f Dockerfile.test -t yani-test . && docker run --rm --network=none yani-test sh -c "command -v mcp-language-server && (command -v basedpyright-langserver || command -v pyright-langserver)"`
 
 ### - [x] Task 19: Implement Canonical `SymbolRef` & Union Consensus in `planner.py`
@@ -306,7 +319,7 @@ Phase 2 upgrades `yani_engine/core/planner.py` from AST-only blast-radius estima
 * **Target File:** `yani_engine/commands/handlers.py`, `yani_engine/core/sandbox.py`, `tests/test_sandbox_worktree_resilience.py`
 * **Location:** `start` handler in `handlers.py`; worktree subprocess env builder in `sandbox.py`; worktree env tests in `test_sandbox_worktree_resilience.py`
 * **Required Action:** Execute CodeGraph index + LSP warmup under `SpanBudgetClass.WARMUP` (`60000ms`) during `start` so subsequent queries meet the `5000ms` budget. Inject `CODEGRAPH_NO_DAEMON="1"` and `DO_NOT_TRACK="1"` into isolated worktree subprocesses and pass the active worktree path to `mcp-language-server --workspace`.
-* **Definition of Done (DoD):** Post-warmup queries complete within `5000ms` on fixture repos and parallel worktrees never spawn duplicate CodeGraph daemons.
+* **Definition of Done (DoD):** Post-warmup queries complete within `5000ms` on fixture repos and parallel worktrees never spawn duplicate CodeGraph daemons. *(Engine runtime parity finalized in T36–T40.)*
 * **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_sandbox_worktree_resilience.py tests/test_split_brain_sandbox.py -v`
 
 ### - [x] Task 21: Implement Scoped Post-Edit Diagnostics Sweep & Unit Tests
@@ -408,7 +421,7 @@ Phase 4 eliminates floating `npx -y` host execution across `.mcp.json`, `claude-
 * **Target File:** `.mcp.json`, `claude-plugin/.mcp.json`, `gemini-extension.json`, `profiles/{security,ci,web,observability,enterprise,data}.mcp.json`
 * **Location:** `mcpServers` blocks in all three host configs; six new profile files
 * **Required Action:** Replace all `-y`/`@latest` specs with exact pinned semvers (invoking pre-baked binaries directly in container configs and `--package=@pkg@PINNED` on host configs), preserve the unified `codegraph.env` block from Task 5, and add zero-auth remote `deepwiki` (`https://mcp.deepwiki.com/mcp`). Create opt-in profiles: `ci` (Dockerized `github-mcp-server` with `--read-only` CLI flag, `--toolsets=repos,pull_requests,actions`, `defer_loading: true`), `web` (containerized `playwright-mcp`, `defer_loading: true`), `security` (`socket`, `trivy-mcp`), `observability` (`mcp-grafana`), `enterprise` (`sonarqube-mcp-server`), and `data` (`--readonly` DB MCP). Keep `claude-plugin/.mcp.json` Docker-free and keyless.
-* **Definition of Done (DoD):** Zero `-y`/`@latest` strings across all host configs and profiles, `ci` uses the `--read-only` CLI flag, and `claude-plugin/.mcp.json` has zero Docker references.
+* **Definition of Done (DoD):** Zero `-y`/`@latest` strings across all host configs and profiles, `ci` uses the `--read-only` CLI flag, and `claude-plugin/.mcp.json` has zero Docker references. *(Engine runtime pinned connector parity finalized in T36–T40.)*
 * **Validation Method:** `docker run --rm --network=none yani-test sh -c "python3 scripts/build_claude_bundle.py --check && pytest tests/test_mcp_circuit.py tests/test_repo_hygiene_and_docs.py -v"`
 
 ### - [x] Task 29: Implement `verify_mcp_hashes.py` & Regenerate Lockfile
@@ -485,3 +498,13 @@ Phase 5 exposes `yani_engine/mcp_server.py` (FastMCP) on top of the modules hard
 * **Required Action:** Document the Four-Plane topology, 4-state `GateStatus` policy, Plane-T token/cache budgets, and `yani-mcp` authz model in `README.md`; mark delivered Phase 2/3 items in `ROADMAP.md`; rebuild `claude-plugin/` via `scripts/build_claude_bundle.py` and execute the complete container verification gate.
 * **Definition of Done (DoD):** Full repository pytest suite passes inside `Dockerfile.test`, `ruff check .` is clean, `check_deps_parity.py` passes, and `build_claude_bundle.py --check` exits 0.
 * **Validation Method:** `docker build -f Dockerfile.test -t yani-test . && docker run --rm --network=none yani-test sh -c "python3 scripts/check_deps_parity.py && python3 scripts/build_claude_bundle.py --check && ruff check . && pytest -v"`
+
+---
+
+# Phase 5 Remediation & Release Hardening (`T36–T46`)
+
+Engine-runtime Plane-B parity, fail-closed circuit/pin enforcement, static CI supply-chain scanning, `.gitleaks.toml` / `_gate_core.py` `.yani` scoping, lockfile synchronization (`uv.lock`), session-scoped quota tests, and v1.0.1 bundle verification (completed via `R-01`..`R-06` before merge to `main`):
+
+- **Engine Plane-B & Breakers (T36–T41):** `connect_mcp` delegates `codegraph` + `mcp_language_server` to `connect_plane_b_sessions` with pinned `context7@4.9.7`, enforces per-call `PersistentCircuitBreaker` checks and unified `fail_closed` timeouts in both `invoke_mcp_tool` and `mcp_wrapper`, pins `WavePlanner._get_file_impact`, locks `lsp:mcp_language_server` in `.mcp.hashes.json` without `require_lockfile_pin=False` or bare-server hash fallbacks.
+- **Plane-C & CI Hygiene (T42–T45):** `.gitleaks.toml` and `_gate_core.py` exclude `.yani`/`.git` before evidence offload (3-way parity synced); CI replaces `snyk-agent-scan --dangerously-run-mcp-servers` with zero-execution `--scan-poisoning`, live LSP pin deps, and `uv lock --check`; `docs/02-configuration.md` and `README.md` document the `stdio` (`tools/list` local trusted) vs HTTP (`on_request` gated) authz boundary.
+- **Release Gate (T46):** Synchronized 5-manifest version SSOT (`1.0.1`), `uv.lock`, `ROADMAP.md`, and `claude-plugin/` bundle.

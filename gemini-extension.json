@@ -1,6 +1,6 @@
 {
   "name": "yani-engine",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Deterministic containment harness and atomic execution skills for AI coding agents.",
   "contextFileName": "SYSTEM_INSTRUCTIONS.md",
   "mcpServers": {

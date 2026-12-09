@@ -246,7 +246,7 @@ Per [ADR-004](docs/adrs/ADR-004-four-plane-mcp-and-token-budgets.md), all execut
 
 ### `yani-mcp` FastMCP Facade & `AuthzMiddleware`
 * **Transport Guard**: Refuses (`sys.exit(1)`) any bind other than `stdio`, Unix domain socket (`~/.yani/mcp.sock`, `os.umask` before bind with `0600` mode), or `127.0.0.1`.
-* **`AuthzMiddleware`**: Constant-time `hmac.compare_digest` bearer authentication, `Path.resolve()` strict containment in `workspace_allowlist`, sliding-window `30` RPM and `250000` hourly token quotas, per-workspace `MultiLoopAsyncLock`, and isolated `<resolved_workspace>/.yani/journal.jsonl` audit logs.
+* **`AuthzMiddleware`**: Constant-time `hmac.compare_digest` bearer authentication, `Path.resolve()` strict containment in `workspace_allowlist`, sliding-window `30` RPM and `250000` hourly token quotas keyed by `<token_hash>:<mcp-session-id>` (or `<token_hash>` on `stdio`), per-workspace `MultiLoopAsyncLock`, and isolated `<resolved_workspace>/.yani/journal.jsonl` audit logs. Over local trusted `stdio`, `tools/list` is unauthenticated by design while `on_call_tool` enforces authz/containment; over HTTP/Unix transports, `on_request` gates all MCP methods.
 * **Facade Surface**: Exposes 4 read/verify tools by default (`yani_blast_radius` `<= 800` chars, `yani_validate_plan`, `yani_diff_audit` `<= 1200` chars, `yani_journal_status`); `yani_gated_execute` is registered strictly when `fastmcp_server.expose_gated_execute = true` and rolls back mutations cleanly if any Plane-C gate or diagnostics sweep fails.
 
 ---
