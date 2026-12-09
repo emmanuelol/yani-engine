@@ -383,11 +383,19 @@ class McpPolicyGuard:
         artifact_ref = str(artifact_path)
 
         marker = f"\n...[TRUNCATED: {artifact_ref}]...\n"
-        remaining = max(limit - len(marker), 0)
-        head_len = int(remaining * 0.65)
-        tail_len = remaining - head_len
-        tail = raw_text[-tail_len:] if tail_len > 0 else ""
-        bounded = (raw_text[:head_len] + marker + tail)[:limit]
+        if limit < len(marker):
+            # Never slice the truncation marker mid-artifact_ref; emit minimal valid JSON within budget.
+            bounded = ""
+            for candidate in ('{"truncated":true}', '{"t":1}', "{}"):
+                if len(candidate) <= limit:
+                    bounded = candidate
+                    break
+        else:
+            remaining = limit - len(marker)
+            head_len = int(remaining * 0.65)
+            tail_len = remaining - head_len
+            tail = raw_text[-tail_len:] if tail_len > 0 else ""
+            bounded = (raw_text[:head_len] + marker + tail)[:limit]
 
         return ToolEnvelope(
             server=server,

@@ -958,4 +958,55 @@ async def test_lsp_pin_and_profile_pin_isolation_fail_closed(tmp_path):
     assert "mcp_language_server" not in sessions
 
 
+def test_bound_output_submarker_limits_emit_safe_fallback_without_slicing_artifact_ref(tmp_path):
+    """T51: bound_output never slices TRUNCATED marker or artifact_ref when limit < len(marker)."""
+    import json
+
+    from yani_engine.core.mcp_policy import McpPolicyGuard
+
+    guard = McpPolicyGuard.from_repo(tmp_path)
+    ev_dir = tmp_path / ".yani" / "evidence"
+    payload = "A" * 500
+    probe = guard.bound_output(
+        "codegraph",
+        "codegraph_explore",
+        payload,
+        max_output_chars=len(payload) - 1,
+        evidence_dir=ev_dir,
+    )
+    assert probe.artifact_ref is not None
+    marker = f"\n...[TRUNCATED: {probe.artifact_ref}]...\n"
+    assert len(marker) > 25
+
+    for limit in (0, 1, 2, 10, len(marker) - 1):
+        env = guard.bound_output(
+            "codegraph",
+            "codegraph_explore",
+            payload,
+            max_output_chars=limit,
+            evidence_dir=ev_dir,
+        )
+        assert env.truncated is True
+        assert env.total_chars == len(payload)
+        assert env.artifact_ref == probe.artifact_ref
+        assert env.emitted_chars == len(env.content) <= limit
+        assert "TRUNCATED" not in env.content
+        assert str(ev_dir) not in env.content
+        assert "evidence" not in env.content
+        if limit < 2:
+            assert env.content == ""
+        else:
+            parsed = json.loads(env.content)
+            assert isinstance(parsed, dict)
+
+    exact = guard.bound_output(
+        "codegraph",
+        "codegraph_explore",
+        payload,
+        max_output_chars=len(marker),
+        evidence_dir=ev_dir,
+    )
+    assert exact.emitted_chars == len(exact.content) == len(marker)
+    assert probe.artifact_ref in exact.content
+
 
