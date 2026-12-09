@@ -30,6 +30,19 @@ Both execution planes share `.yani/journal/` (`schema_version: 1`, see [ADR-003]
 - `journal_retention_days` (default `30`): Rotates closed/stale `.jsonl` logs to `.yani/journal/archive/`.
 - `journal_max_blob_mb` (default `50`): LRU cap on `.yani/journal/blobs/`.
 
+## 4. Optional Docker MCP Gateway (`profiles/gateway.mcp.json`)
+
+For isolated multi-server tool execution via Docker MCP Gateway without Docker Desktop:
+- Install the headless CLI plugin binary at `~/.docker/cli-plugins/docker-mcp` (`chmod +x ~/.docker/cli-plugins/docker-mcp`).
+- Enable the opt-in profile [gateway.mcp.json](../profiles/gateway.mcp.json), which launches `docker mcp gateway run --cpus=2 --memory=2g`.
+- Default host configs (including `claude-plugin/.mcp.json`) remain Docker-free and stdio-pinned.
+
+### Host Non-Interactive `npx` Prerequisite
+Host configs omit `-y`/`--yes` for supply-chain safety; pre-install pinned stdio MCP binaries once on developer hosts so non-interactive clients do not prompt:
+```bash
+npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7
+```
+
 ## Related Docs
 
 - [Installation Guide](01-installation.md)

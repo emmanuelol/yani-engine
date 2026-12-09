@@ -45,6 +45,25 @@ def test_mcp_wrapper_sanitization(raw_tool_name, expected_sanitized_name, input_
         assert wrapper.__annotations__[param] == expected_type
 
 
+@patch.dict(os.environ, {"GEMINI_API_KEY": "dummy_key"})
+def test_mcp_wrapper_supports_mcp2_input_schema():
+    import inspect
+
+    class _Mcp2Tool:
+        name = "explore"
+        description = "Mcp2 tool"
+        input_schema = {"properties": {"query": {"type": "string"}}, "required": ["query"]}
+
+        def __getattr__(self, item: str):
+            raise AttributeError(item)
+
+    wrapper = create_mcp_wrapper("codegraph", _Mcp2Tool(), {"codegraph": MagicMock()}, {}, config)
+    assert wrapper.__annotations__ == {"query": str}
+    sig = inspect.signature(wrapper)
+    assert sig.parameters["query"].default is inspect.Parameter.empty
+    assert wrapper._mcp_input_schema == _Mcp2Tool.input_schema
+
+
 def test_context_assembler_radius_scoped_progressive_disclosure_and_8k_cap(tmp_path):
     from scripts.context_assembler import assemble_radius_context
     from yani_engine.core.planner import ConsensusBlastRadius, SymbolRef

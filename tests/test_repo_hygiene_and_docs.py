@@ -59,3 +59,30 @@ def test_docs_numbering_sequence_and_markdown_links():
 
     memory_text = (REPO_ROOT / "memory.md").read_text(encoding="utf-8")
     assert "| Task ID | Title | Type | Status |" in memory_text
+
+
+def test_gateway_profile_and_architecture_docs_synced():
+    import json
+
+    gateway_path = REPO_ROOT / "profiles" / "gateway.mcp.json"
+    assert gateway_path.is_file(), "Missing profiles/gateway.mcp.json"
+    gw = json.loads(gateway_path.read_text(encoding="utf-8"))
+    servers = gw.get("mcpServers", {})
+    assert servers, "profiles/gateway.mcp.json missing mcpServers"
+    gw_cfg = next(iter(servers.values()))
+    assert gw_cfg.get("command") == "docker"
+    args = gw_cfg.get("args", [])
+    assert args[:3] == ["mcp", "gateway", "run"]
+    assert any(a.startswith("--cpus") for a in args)
+    assert any(a.startswith("--memory") for a in args)
+
+    cfg_doc = (REPO_ROOT / "docs" / "02-configuration.md").read_text(encoding="utf-8")
+    assert "~/.docker/cli-plugins/docker-mcp" in cfg_doc
+    assert "profiles/gateway.mcp.json" in cfg_doc
+    assert "npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7" in cfg_doc
+
+    arch_doc = (REPO_ROOT / "docs" / "05-architecture.md").read_text(encoding="utf-8")
+    for token in ("Plane A", "Plane B", "Plane C", "Plane T", "claude-plugin/", "deepwiki"):
+        assert token in arch_doc, f"Missing {token} in docs/05-architecture.md"
+    for forbidden in ("Plane D", "Plane O", "Plane E"):
+        assert forbidden not in arch_doc, f"Contradictory plane {forbidden} in docs/05-architecture.md"

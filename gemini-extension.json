@@ -7,15 +7,14 @@
     "context7": {
       "command": "npx",
       "args": [
-        "-y",
-        "@upstash/context7-mcp"
+        "--package=@upstash/context7-mcp@4.9.7",
+        "context7-mcp"
       ]
     },
     "codegraph": {
       "command": "npx",
       "args": [
-        "-y",
-        "--package=@colbymchenry/codegraph",
+        "--package=@colbymchenry/codegraph@1.6.7",
         "codegraph",
         "serve",
         "--mcp",
@@ -26,6 +25,10 @@
         "CODEGRAPH_NO_DAEMON": "1",
         "DO_NOT_TRACK": "1"
       }
+    },
+    "deepwiki": {
+      "type": "http",
+      "url": "https://mcp.deepwiki.com/mcp"
     }
   },
   "excludeTools": [

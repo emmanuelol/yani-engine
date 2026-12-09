@@ -564,4 +564,61 @@ def test_lsp_profile_and_policy_guard_blocks_write_tools():
             guard.authorize_call("mcp_language_server", blocked, {})
 
 
+def test_host_configs_pinned_no_floating_flags_and_deepwiki_present():
+    import json
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    host_paths = [
+        repo_root / ".mcp.json",
+        repo_root / "claude-plugin" / ".mcp.json",
+        repo_root / "gemini-extension.json",
+    ]
+    for hp in host_paths:
+        raw = hp.read_text(encoding="utf-8")
+        assert "@latest" not in raw
+        data = json.loads(raw)
+        servers = data["mcpServers"]
+        for srv_name, srv in servers.items():
+            args = [str(a) for a in srv.get("args", [])]
+            assert "-y" not in args and "--yes" not in args, f"{hp}:{srv_name} uses floating -y"
+        assert any("@upstash/context7-mcp@4.9.7" in str(a) for a in servers["context7"]["args"])
+        assert any("@colbymchenry/codegraph@1.6.7" in str(a) for a in servers["codegraph"]["args"])
+        assert "--no-telemetry" in servers["codegraph"]["args"]
+        assert servers["deepwiki"]["url"] == "https://mcp.deepwiki.com/mcp"
+
+    claude_raw = (repo_root / "claude-plugin" / ".mcp.json").read_text(encoding="utf-8").lower()
+    assert "docker" not in claude_raw
+
+
+def test_composable_profiles_pinned_and_hardened():
+    import json
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    expected_profiles = ("security", "ci", "web", "observability", "enterprise", "data")
+    for name in expected_profiles:
+        p = repo_root / "profiles" / f"{name}.mcp.json"
+        assert p.is_file(), f"Missing profile: {p}"
+        raw = p.read_text(encoding="utf-8")
+        assert "@latest" not in raw
+        data = json.loads(raw)
+        servers = data["mcpServers"]
+        assert servers
+        for srv_name, srv in servers.items():
+            args = [str(a) for a in srv.get("args", [])]
+            assert "-y" not in args and "--yes" not in args, f"{p}:{srv_name} uses floating -y"
+
+    ci_srv = json.loads((repo_root / "profiles" / "ci.mcp.json").read_text(encoding="utf-8"))["mcpServers"]["github"]
+    assert "--read-only" in ci_srv["args"]
+    assert "--toolsets=repos,pull_requests,actions" in ci_srv["args"]
+    assert ci_srv["defer_loading"] is True
+
+    web_srv = json.loads((repo_root / "profiles" / "web.mcp.json").read_text(encoding="utf-8"))["mcpServers"]["playwright"]
+    assert web_srv["defer_loading"] is True
+
+    data_srv = json.loads((repo_root / "profiles" / "data.mcp.json").read_text(encoding="utf-8"))["mcpServers"]["postgres"]
+    assert "--readonly" in data_srv["args"]
+
+
 

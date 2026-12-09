@@ -77,3 +77,108 @@ def test_plane_t_prefix_8k_context_and_output_compression_no_bleed(tmp_path):
     assert comp["summary"] == "PASS: 10 passed in 0.42s"
 
 
+def test_default_profile_schema_tokens_under_policy_cap():
+    import asyncio
+    import json
+    import shutil
+    import tomllib
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    safety = tomllib.loads((repo_root / "policies" / "yani-safety.toml").read_text(encoding="utf-8"))
+    plane_t = safety["plane_t"]
+    assert "default_profile_schema_max_tokens" in plane_t
+    cap = plane_t["default_profile_schema_max_tokens"]
+    assert isinstance(cap, int)
+    assert 0 < cap <= 4500
+
+    if shutil.which("codegraph") and shutil.which("context7-mcp"):
+        from scripts.pin_mcp_hashes import _snapshot_stdio_server
+
+        cfg = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+        tools = []
+        for name in ("codegraph", "context7"):
+            tools.extend(asyncio.run(_snapshot_stdio_server(cfg[name])))
+        measured = len(json.dumps(tools, sort_keys=True)) // 4
+        assert measured <= cap, f"Measured schema tokens {measured} > cap {cap}"
+    else:
+        fixture = json.loads((repo_root / "tests" / "fixtures" / "mcp_tools_list.json").read_text(encoding="utf-8"))
+        tools = [t for srv in ("codegraph", "context7") for t in fixture.get(srv, [])]
+        measured = len(json.dumps(tools, sort_keys=True)) // 4
+        assert measured <= cap, f"Fixture schema tokens {measured} > cap {cap}"
+
+
+def test_lite_script_stdout_capped_and_tool_sort_deterministic():
+    import tomllib
+    from pathlib import Path
+    from yani_engine.core._gate_core import GateResult, format_bounded_digest
+    from yani_engine.core.prompt_builder import sort_tools_deterministically
+
+    repo_root = Path(__file__).resolve().parent.parent
+    safety = tomllib.loads((repo_root / "policies" / "yani-safety.toml").read_text(encoding="utf-8"))
+    max_chars = safety["plane_t"]["lite_script_stdout_max_chars"]
+    assert max_chars == 1200
+
+    synthetic = [
+        GateResult(
+            gate="semgrep",
+            status="failed",
+            blocking=True,
+            findings=[{"id": i, "message": f"finding-{i}: " + ("x" * 80)} for i in range(50)],
+            finding_count=200,
+            artifact_ref=".yani/evidence/semgrep.json",
+            note="synthetic overflow",
+        )
+    ]
+    digest = format_bounded_digest(synthetic, max_chars=max_chars)
+    assert len(digest) <= max_chars
+
+    tools_a = [{"name": "z_tool"}, {"name": "a_tool"}, {"name": "m_tool"}]
+    tools_b = [{"name": "m_tool"}, {"name": "z_tool"}, {"name": "a_tool"}]
+    assert [t["name"] for t in sort_tools_deterministically(tools_a)] == [
+        t["name"] for t in sort_tools_deterministically(tools_b)
+    ] == ["a_tool", "m_tool", "z_tool"]
+
+
+def test_golden_scenario_p95_token_drift_within_10_percent():
+    from yani_engine.core.orchestrator import LLMOrchestrator
+
+    orch = LLMOrchestrator()
+    tools = [{"name": "codegraph_explore"}, {"name": "context7_resolve"}]
+    turn_tokens: list[int] = []
+    for i in range(20):
+        assembled = orch.prompt_builder.build_cache_safe_prefix(
+            tools=tools,
+            system_rules="SYS " * 200,
+            wave_task="T-30 golden scenario",
+            delta_hunks=f"delta-{i}",
+        )
+        turn_tokens.append(len(assembled["full_prompt"]) // 4)
+
+    p95 = sorted(turn_tokens)[int(0.95 * len(turn_tokens)) - 1]
+    baseline_tokens = turn_tokens[0]
+    assert baseline_tokens > 0
+    drift = abs(p95 - baseline_tokens) / max(baseline_tokens, 1)
+    assert drift <= 0.10, f"p95 token drift {drift:.2%} exceeded 10% (baseline={baseline_tokens}, p95={p95})"
+
+
+def test_ci_workflow_has_mcp_supply_chain_job():
+    from pathlib import Path
+
+    ci_text = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "mcp-supply-chain:" in ci_text
+    assert 'version: "0.6.14"' in ci_text
+    assert "npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7" in ci_text
+    assert (
+        "scripts/verify_mcp_hashes.py --check-pins .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json"
+        in ci_text
+    )
+    assert "scripts/verify_mcp_hashes.py --check-hashes --local-only" in ci_text
+    assert "codegraph init -y --local-only" in ci_text
+    assert "uvx snyk-agent-scan@0.7.3" in ci_text
+    assert "--dangerously-run-mcp-servers" in ci_text
+    assert "def walk(" in ci_text
+
+

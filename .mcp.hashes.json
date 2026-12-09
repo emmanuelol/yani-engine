@@ -8,7 +8,7 @@
       },
       "profile": "claude-plugin",
       "server": "codegraph",
-      "sha256": "ddd214e24daaecbbfd2bfe31eae89efc87afc13ee5c841c94e6e12b893506779",
+      "sha256": "5ed9c254017d28ae62c2b06dd7ba332a3883e38f8d318f793f60038f002a7516",
       "tool_count": 6
     },
     "claude-plugin:context7": {
@@ -26,7 +26,7 @@
       },
       "profile": "gemini-extension",
       "server": "codegraph",
-      "sha256": "ddd214e24daaecbbfd2bfe31eae89efc87afc13ee5c841c94e6e12b893506779",
+      "sha256": "5ed9c254017d28ae62c2b06dd7ba332a3883e38f8d318f793f60038f002a7516",
       "tool_count": 6
     },
     "gemini-extension:context7": {
@@ -44,7 +44,7 @@
       },
       "profile": "root",
       "server": "codegraph",
-      "sha256": "ddd214e24daaecbbfd2bfe31eae89efc87afc13ee5c841c94e6e12b893506779",
+      "sha256": "5ed9c254017d28ae62c2b06dd7ba332a3883e38f8d318f793f60038f002a7516",
       "tool_count": 6
     },
     "root:context7": {

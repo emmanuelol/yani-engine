@@ -12,9 +12,9 @@
 | **Phase 1** | Container Toolchain & Plane-C Dual-Mode Deterministic Gates | T10–T17 | Done | `8 / 8` |
 | **Phase 2** | Plane-B Cross-Paradigm AST+LSP Consensus & Scoped Diagnostics | T18–T21 | Done | `4 / 4` |
 | **Phase 3** | Plane-T Long-Session Token/Cache Engine, Targeted Tests & Mechanical Waves | T22–T27 | Done | `6 / 6` |
-| **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Not Started | `0 / 4` |
+| **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Done | `4 / 4` |
 | **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Not Started | `0 / 4` |
-| **Total** | | **T1–T35** | **77%** | **`27 / 35`** |
+| **Total** | | **T1–T35** | **89%** | **`31 / 35`** |
 
 ### Quick Checklist
 
@@ -50,10 +50,10 @@
   - [x] Task 26: Emit Token/Cache Telemetry & Surface Per-Wave Metrics in Report
   - [x] Task 27: Add `mechanical_rewrite` Wave Type via `ast-grep-py`
 - **Phase 4:**
-  - [ ] Task 28: Pin All Host Configs & Author Composable `profiles/*.mcp.json` (`C2`)
-  - [ ] Task 29: Implement `verify_mcp_hashes.py` & Regenerate Lockfile
-  - [ ] Task 30: Add CI Supply-Chain Job & Measured Schema Budget Gate
-  - [ ] Task 31: Add Headless Docker MCP Gateway Profile & Update Architecture Docs
+  - [x] Task 28: Pin All Host Configs & Author Composable `profiles/*.mcp.json` (`C2`)
+  - [x] Task 29: Implement `verify_mcp_hashes.py` & Regenerate Lockfile
+  - [x] Task 30: Add CI Supply-Chain Job & Measured Schema Budget Gate
+  - [x] Task 31: Add Headless Docker MCP Gateway Profile & Update Architecture Docs
 - **Phase 5:**
   - [ ] Task 32: Implement Transport Guard, `AuthzMiddleware` & Transport/Authz Tests
   - [ ] Task 33: Register Facade Tools, Sandbox-Routed Audit, CLI Entrypoint & Tool Tests
@@ -403,7 +403,7 @@ Phase 4 eliminates floating `npx -y` host execution across `.mcp.json`, `claude-
 
 ### (C) Execution Action Plan
 
-### - [ ] Task 28: Pin All Host Configs & Author Composable `profiles/*.mcp.json` (C2)
+### - [x] Task 28: Pin All Host Configs & Author Composable `profiles/*.mcp.json` (C2)
 
 * **Target File:** `.mcp.json`, `claude-plugin/.mcp.json`, `gemini-extension.json`, `profiles/{security,ci,web,observability,enterprise,data}.mcp.json`
 * **Location:** `mcpServers` blocks in all three host configs; six new profile files
@@ -411,7 +411,7 @@ Phase 4 eliminates floating `npx -y` host execution across `.mcp.json`, `claude-
 * **Definition of Done (DoD):** Zero `-y`/`@latest` strings across all host configs and profiles, `ci` uses the `--read-only` CLI flag, and `claude-plugin/.mcp.json` has zero Docker references.
 * **Validation Method:** `docker run --rm --network=none yani-test sh -c "python3 scripts/build_claude_bundle.py --check && pytest tests/test_mcp_circuit.py tests/test_repo_hygiene_and_docs.py -v"`
 
-### - [ ] Task 29: Implement `verify_mcp_hashes.py` & Regenerate Lockfile
+### - [x] Task 29: Implement `verify_mcp_hashes.py` & Regenerate Lockfile
 
 * **Target File:** `scripts/verify_mcp_hashes.py`, `.mcp.hashes.json`
 * **Location:** New verification script; updated lockfile
@@ -419,15 +419,15 @@ Phase 4 eliminates floating `npx -y` host execution across `.mcp.json`, `claude-
 * **Definition of Done (DoD):** Script exits non-zero on unpinned specs or any schema hash drift, and `--check-pins` + `--check-hashes --local-only` pass under `--network=none`.
 * **Validation Method:** `docker run --rm --network=none yani-test sh -c "python3 scripts/verify_mcp_hashes.py --check-pins .mcp.json claude-plugin/.mcp.json gemini-extension.json profiles/*.mcp.json && python3 scripts/verify_mcp_hashes.py --check-hashes --local-only"`
 
-### - [ ] Task 30: Add CI Supply-Chain Job & Measured Schema Budget Gate
+### - [x] Task 30: Add CI Supply-Chain Job & Measured Schema Budget Gate
 
 * **Target File:** `.github/workflows/ci.yml`, `policies/yani-safety.toml`, `tests/test_token_bleed.py`
 * **Location:** New `mcp-supply-chain` job in `.github/workflows/ci.yml`; measured cap in `policies/yani-safety.toml`; assertions in existing `tests/test_token_bleed.py`
 * **Required Action:** Add `mcp-supply-chain` to `.github/workflows/ci.yml` running: (1) `verify_mcp_hashes.py --check-pins` and `--check-hashes`; and (2) pinned `mcp-scan` poisoning scan (as an independent security step after verifying its CLI flags). In `tests/test_token_bleed.py`, measure actual default-profile tool-schema tokens, record `default_profile_schema_max_tokens = ceil(measured * 1.1)` in `policies/yani-safety.toml`, and assert default schema tokens ≤ cap, lite script stdout ≤ 1,200 chars, deterministic tool sort stability, and golden-scenario p95 token drift ≤ 10%.
 * **Definition of Done (DoD):** CI fails closed on unpinned specs, hash drift, poisoning flags, measured schema overflow, or oversized lite stdout.
-* **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_token_bleed.py -v`
+* **Validation Method:** `docker run --rm --network=none yani-test pytest tests/test_token_bleed.py tests/test_mcp_policy.py -v`
 
-### - [ ] Task 31: Add Headless Docker MCP Gateway Profile & Update Architecture Docs
+### - [x] Task 31: Add Headless Docker MCP Gateway Profile & Update Architecture Docs
 
 * **Target File:** `profiles/gateway.mcp.json`, `docs/02-configuration.md`, `docs/05-architecture.md`
 * **Location:** New `profiles/gateway.mcp.json`; MCP isolation section in `docs/02-configuration.md`; Four-Plane topology section in existing `docs/05-architecture.md`

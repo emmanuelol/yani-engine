@@ -43,6 +43,7 @@ from yani_engine.core.mcp_policy import (
     McpPolicyGuard,
     RuntimeSchemaPinError,
     ToolEnvelope,
+    extract_tool_input_schema,
 )
 
 if TYPE_CHECKING:
@@ -277,9 +278,10 @@ def create_mcp_wrapper(
     # 3. Dynamic Signature Injection — maps JSON Schema types to Python annotations
     params = []
     annotations: dict = {}
+    tool_schema = extract_tool_input_schema(tool)
 
-    if hasattr(tool, "inputSchema") and tool.inputSchema and "properties" in tool.inputSchema:
-        for prop_name, prop_schema in tool.inputSchema["properties"].items():
+    if "properties" in tool_schema:
+        for prop_name, prop_schema in tool_schema["properties"].items():
             ptype = str
             if prop_schema.get("type") == "integer":
                 ptype = int
@@ -290,7 +292,7 @@ def create_mcp_wrapper(
             elif prop_schema.get("type") == "array":
                 ptype = list
 
-            is_req = prop_name in tool.inputSchema.get("required", [])
+            is_req = prop_name in tool_schema.get("required", [])
             default = inspect.Parameter.empty if is_req else None
 
             annotations[prop_name] = ptype
@@ -311,7 +313,7 @@ def create_mcp_wrapper(
     if doc_str and len(doc_str) > 1024:
         doc_str = doc_str[:1021] + "..."
     mcp_wrapper.__doc__ = doc_str
-    mcp_wrapper._mcp_input_schema = getattr(tool, "inputSchema", None)
+    mcp_wrapper._mcp_input_schema = tool_schema or None
 
     return mcp_wrapper
 

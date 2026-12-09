@@ -138,3 +138,203 @@ def test_real_policies_yani_safety_toml_v2_contract():
     for gate_name, gate_cfg in gates.items():
         assert "fail_mode" in gate_cfg, f"{gate_name} missing fail_mode"
         assert "block_on_missing_tool" in gate_cfg, f"{gate_name} missing block_on_missing_tool"
+
+
+def test_verify_mcp_hashes_check_pins_rejects_unpinned_and_floating(tmp_path):
+    from scripts.verify_mcp_hashes import check_pins
+
+    bad_mcp = tmp_path / "bad.mcp.json"
+    bad_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "floating": {"command": "npx", "args": ["-y", "@upstash/context7-mcp@latest"]},
+                    "unpinned_pkg": {"command": "npx", "args": ["codegraph"]},
+                    "docker_latest": {"command": "docker", "args": ["run", "mcp/server:latest"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    errors = check_pins([bad_mcp])
+    assert len(errors) >= 3
+    joined = "\n".join(errors)
+    assert "-y" in joined
+    assert "@latest" in joined
+    assert "unpinned" in joined.lower() or "version" in joined.lower()
+
+    good_mcp = tmp_path / "good.mcp.json"
+    good_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "context7": {
+                        "command": "npx",
+                        "args": ["--package=@upstash/context7-mcp@4.9.7", "context7-mcp"],
+                    },
+                    "codegraph": {
+                        "command": "npx",
+                        "args": ["--package=@colbymchenry/codegraph@1.6.7", "codegraph", "--no-telemetry"],
+                    },
+                    "deepwiki": {"type": "http", "url": "https://mcp.deepwiki.com/mcp"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_pins([good_mcp]) == []
+
+
+def test_verify_mcp_hashes_check_hashes_detects_drift(tmp_path, monkeypatch):
+    from scripts import verify_mcp_hashes
+
+    lockfile = tmp_path / ".mcp.hashes.json"
+    lockfile.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "mode": "stdio",
+                "hashes": {
+                    "default:codegraph": {
+                        "env": "default",
+                        "profile": "default",
+                        "server": "codegraph",
+                        "sha256": "0" * 64,
+                        "tool_count": 1,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        verify_mcp_hashes,
+        "compute_lockfile_payload",
+        lambda **kwargs: {
+            "schema_version": 1,
+            "mode": "stdio",
+            "hashes": {
+                "default:codegraph": {
+                    "env": "default",
+                    "profile": "default",
+                    "server": "codegraph",
+                    "sha256": "1" * 64,
+                    "tool_count": 1,
+                }
+            },
+        },
+    )
+
+    errors = verify_mcp_hashes.check_hashes(lockfile_path=lockfile, local_only=True)
+    assert errors
+    assert "default:codegraph" in "\n".join(errors)
+
+    monkeypatch.setattr(
+        verify_mcp_hashes,
+        "compute_lockfile_payload",
+        lambda **kwargs: json.loads(lockfile.read_text(encoding="utf-8")),
+    )
+    assert verify_mcp_hashes.check_hashes(lockfile_path=lockfile, local_only=True) == []
+
+
+def test_verify_mcp_hashes_check_pins_closes_npx_and_docker_bypasses(tmp_path):
+    from scripts.verify_mcp_hashes import check_pins
+
+    bypass_mcp = tmp_path / "bypass.mcp.json"
+    bypass_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "npx_multi_unpinned": {
+                        "command": "npx",
+                        "args": ["--package=@upstash/context7-mcp@4.9.7", "--package=evilpkg", "context7-mcp"],
+                    },
+                    "docker_gateway_spoof": {
+                        "command": "docker",
+                        "args": ["run", "gateway"],
+                    },
+                    "docker_volume_colon_spoof": {
+                        "command": "docker",
+                        "args": ["run", "-v", "/host:/container", "-p", "8080:80", "mcp/grafana"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    errors = check_pins([bypass_mcp])
+    joined = "\n".join(errors)
+    assert "npx_multi_unpinned" in joined
+    assert "docker_gateway_spoof" in joined
+    assert "docker_volume_colon_spoof" in joined
+
+    valid_mcp = tmp_path / "valid_docker.mcp.json"
+    valid_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "registry_port": {
+                        "command": "docker",
+                        "args": ["run", "-i", "--rm", "localhost:5000/org/img:1.0.0"],
+                    },
+                    "sha256_pin": {
+                        "command": "docker",
+                        "args": ["run", f"ghcr.io/org/img@sha256:{'a' * 64}"],
+                    },
+                    "gateway": {
+                        "command": "docker",
+                        "args": ["mcp", "gateway", "run", "--cpus=2", "--memory=2g"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_pins([valid_mcp]) == []
+
+
+def test_real_policies_playwright_envelope_and_profile_env_passthrough():
+    safety = tomllib.loads(SAFETY_TOML.read_text(encoding="utf-8"))
+    pw = safety["mcp_servers"]["playwright"]
+    assert pw["max_output_chars"] == 1600
+
+    obs = json.loads((REPO_ROOT / "profiles" / "observability.mcp.json").read_text(encoding="utf-8"))
+    obs_args = obs["mcpServers"]["grafana"]["args"]
+    assert "GRAFANA_URL" in obs_args and "GRAFANA_API_KEY" in obs_args
+
+    ent = json.loads((REPO_ROOT / "profiles" / "enterprise.mcp.json").read_text(encoding="utf-8"))
+    ent_args = ent["mcpServers"]["sonarqube"]["args"]
+    assert "SONARQUBE_TOKEN" in ent_args and "SONARQUBE_URL" in ent_args
+
+
+def test_verify_mcp_hashes_rejects_floating_docker_tags_and_empty_lockfile(tmp_path, monkeypatch):
+    from scripts import verify_mcp_hashes
+
+    floating_tags = tmp_path / "floating_tags.mcp.json"
+    floating_tags.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "docker_main": {"command": "docker", "args": ["run", "mcp/grafana:main"]},
+                    "docker_edge": {"command": "docker", "args": ["run", "--mount", "src=a,dst=/b", "mcp/grafana:edge"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    errors = verify_mcp_hashes.check_pins([floating_tags])
+    joined = "\n".join(errors)
+    assert "docker_main" in joined
+    assert "docker_edge" in joined
+
+    empty_lock = tmp_path / "empty.hashes.json"
+    empty_lock.write_text(json.dumps({"schema_version": 1, "mode": "stdio", "hashes": {}}), encoding="utf-8")
+    monkeypatch.setattr(
+        verify_mcp_hashes,
+        "compute_lockfile_payload",
+        lambda **kwargs: {"schema_version": 1, "mode": "stdio", "hashes": {}},
+    )
+    hash_errors = verify_mcp_hashes.check_hashes(lockfile_path=empty_lock, local_only=True)
+    assert hash_errors
+    assert "zero" in "\n".join(hash_errors).lower() or "empty" in "\n".join(hash_errors).lower()

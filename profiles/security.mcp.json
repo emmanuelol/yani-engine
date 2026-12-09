@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "socket": {
+      "command": "npx",
+      "args": [
+        "--package=@socketsecurity/cli@1.0.15",
+        "socket",
+        "mcp"
+      ]
+    },
+    "trivy": {
+      "command": "trivy",
+      "args": [
+        "mcp",
+        "--skip-db-update",
+        "--skip-java-db-update"
+      ]
+    }
+  }
+}

@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from yani_engine.core.mcp_policy import compute_tool_schema_hash
+from yani_engine.core.mcp_policy import compute_tool_schema_hash, extract_tool_input_schema
 
 HOST_CONFIGS: dict[str, Path] = {
     "root": REPO_ROOT / ".mcp.json",
@@ -54,6 +54,9 @@ def _resolve_local_command(command: str, args: list[str]) -> tuple[str, list[str
         if "@upstash/context7-mcp" in args and shutil.which("context7-mcp"):
             idx = args.index("@upstash/context7-mcp")
             return "context7-mcp", args[idx + 1 :]
+        if "context7-mcp" in args and shutil.which("context7-mcp"):
+            idx = args.index("context7-mcp")
+            return "context7-mcp", args[idx + 1 :]
     return command, args
 
 
@@ -84,7 +87,7 @@ async def _snapshot_stdio_server(cfg: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "name": t.name,
                 "description": t.description or "",
-                "inputSchema": t.inputSchema or {},
+                "inputSchema": extract_tool_input_schema(t),
             }
             for t in resp.tools
         ]
