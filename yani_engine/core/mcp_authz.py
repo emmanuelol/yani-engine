@@ -459,6 +459,17 @@ def _is_http_request_active() -> bool:
         return False
 
 
+def resolve_quota_client_id(
+    bearer_token: str | None,
+    *,
+    session_id: str | None = None,
+) -> str:
+    """Derive per-session quota key when `mcp-session-id` exists, else token hash (stdio)."""
+    tok_hash = hashlib.sha256((bearer_token or "").encode("utf-8")).hexdigest()[:16]
+    cleaned_sid = (session_id or "").strip()
+    return f"{tok_hash}:{cleaned_sid}" if cleaned_sid else tok_hash
+
+
 def _extract_session_id(
     headers: Mapping[str, str],
     meta: Mapping[str, Any],
@@ -528,9 +539,8 @@ class AuthzMiddleware(Middleware):
         raw_workspace = raw_args.get("workspace") or raw_args.get("workspace_path") or ""
         resolved_ws = resolve_allowed_workspace(str(raw_workspace), self.workspace_allowlist)
 
-        tok_hash = hashlib.sha256((presented or "").encode("utf-8")).hexdigest()[:16]
         session_id = _extract_session_id(headers, meta, context)
-        client_id = f"{tok_hash}:{session_id}" if session_id else tok_hash
+        client_id = resolve_quota_client_id(presented, session_id=session_id)
         input_tokens = estimate_tokens(json.dumps(dict(raw_args), sort_keys=True, default=str))
         self.quota_tracker.check_and_consume(client_id, input_tokens)
 

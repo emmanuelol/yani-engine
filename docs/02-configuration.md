@@ -43,6 +43,14 @@ Host configs omit `-y`/`--yes` for supply-chain safety; pre-install pinned stdio
 npm install -g @upstash/context7-mcp@4.9.7 @colbymchenry/codegraph@1.6.7
 ```
 
+## 5. `yani-mcp` FastMCP Server Authz & Transport Boundaries
+
+`yani serve-mcp` validates transport, toolchain, and per-request authorization in [mcp_authz.py](../yani_engine/core/mcp_authz.py):
+- **Loopback/Unix-only transport:** Refuses any bind other than `stdio`, a local Unix domain socket (`~/.yani/mcp.sock`, created with `os.umask(0o077)` before bind -> mode `0600`), or `127.0.0.1`.
+- **`stdio` vs HTTP authz boundary:** Over `stdio`, `tools/list` (and `initialize`) are unauthenticated by design because `stdio` runs over a local trusted parent-child pipe; `on_call_tool` still enforces workspace allowlist containment and bearer authn when configured. Over HTTP and Unix domain sockets, `AuthzMiddleware.on_request` gates **all** MCP methods (including `initialize`, `tools/list`, resources, and prompts) with constant-time bearer verification.
+- **Per-client quota keying:** `SlidingWindowQuotaTracker` keys rate limits (`30` RPM, `250000` tokens/hour) on `<token_hash>:<mcp-session-id>` when `mcp-session-id` is present so concurrent HTTP clients sharing a bearer token retain independent budgets, falling back to `<token_hash>` on single-tenant `stdio`.
+- **Execution gating:** `authz_mode` defaults to `"read_verify_only"`, rejecting `yani_gated_execute` unless explicitly enabled alongside `expose_gated_execute = true`.
+
 ## Related Docs
 
 - [Installation Guide](01-installation.md)
