@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from fastmcp.exceptions import ToolError
-from fastmcp.server.dependencies import get_http_headers
+from fastmcp.server.dependencies import get_http_headers, get_http_request
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from filelock import FileLock
 
@@ -31,7 +31,10 @@ from yani_engine.core.locks import MultiLoopAsyncLock
 ENGINE_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_RPM_LIMIT = 30
 DEFAULT_HOURLY_TOKEN_LIMIT = 250_000
+DEFAULT_MAX_NEW_CONTENT_BYTES = 1_048_576
+DEFAULT_JOURNAL_TAIL_BYTES = 65_536
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1"})
+VALID_AUTHZ_MODES = frozenset({"read_verify_only", "gated_execute"})
 
 _WORKSPACE_LOCK_GUARD = threading.Lock()
 _WORKSPACE_ASYNC_LOCKS: dict[str, MultiLoopAsyncLock] = {}
@@ -49,14 +52,27 @@ class FastMcpServerConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     socket_path: str = "~/.yani/mcp.sock"
-    authz_mode: str = "read_verify_only"
+    authz_mode: str | None = None
     expose_gated_execute: bool = False
     workspace_allowlist: tuple[str, ...] = ()
     bearer_token: str | None = None
     bearer_token_env: str = "YANI_MCP_TOKEN"
     rpm_limit: int = DEFAULT_RPM_LIMIT
     hourly_token_limit: int = DEFAULT_HOURLY_TOKEN_LIMIT
+    max_new_content_bytes: int = DEFAULT_MAX_NEW_CONTENT_BYTES
     audit_in_sandbox: bool = False
+
+    def __post_init__(self) -> None:
+        resolved_mode = (
+            self.authz_mode
+            if self.authz_mode is not None
+            else ("gated_execute" if self.expose_gated_execute else "read_verify_only")
+        )
+        if resolved_mode not in VALID_AUTHZ_MODES:
+            raise ValueError(
+                f"Invalid fastmcp_server.authz_mode '{resolved_mode}'; expected one of {sorted(VALID_AUTHZ_MODES)}"
+            )
+        object.__setattr__(self, "authz_mode", resolved_mode)
 
     @classmethod
     def from_repo(cls, repo_root: Path | None = None) -> FastMcpServerConfig:
@@ -90,6 +106,7 @@ class FastMcpServerConfig:
             bearer_token_env=token_env,
             rpm_limit=int(raw_cfg.get("rpm_limit", DEFAULT_RPM_LIMIT)),
             hourly_token_limit=int(raw_cfg.get("hourly_token_limit", DEFAULT_HOURLY_TOKEN_LIMIT)),
+            max_new_content_bytes=int(raw_cfg.get("max_new_content_bytes", DEFAULT_MAX_NEW_CONTENT_BYTES)),
             audit_in_sandbox=bool(raw_cfg.get("audit_in_sandbox", False)),
         )
 
@@ -153,6 +170,16 @@ def bind_unix_socket(socket_path: str | Path) -> socket.socket:
             st_existing = target.stat()
             if not stat.S_ISSOCK(st_existing.st_mode):
                 raise PermissionError(f"Refusing to overwrite non-socket path: {target}")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(target))
+            except OSError:
+                pass
+            else:
+                raise PermissionError(f"Unix socket is already active: {target}")
+            finally:
+                probe.close()
             target.unlink()
 
         # Tighten to 0o177 before bind() so Linux AF_UNIX inode starts at 0o600 atomically.
@@ -367,12 +394,27 @@ async def append_workspace_journal_event(resolved_workspace: Path, event: dict[s
     return await asyncio.to_thread(_append_workspace_journal_sync, resolved_workspace, event)
 
 
-def read_workspace_journal_status(resolved_workspace: Path) -> dict[str, Any]:
-    """Read isolated workspace journal state from `.yani/journal.jsonl` and `.yani/journal/index.json`."""
+def read_workspace_journal_status(
+    resolved_workspace: Path,
+    *,
+    tail_bytes: int = DEFAULT_JOURNAL_TAIL_BYTES,
+) -> dict[str, Any]:
+    """Read isolated workspace journal tail from `.yani/journal.jsonl` and `.yani/journal/index.json`."""
     jpath = workspace_journal_path(resolved_workspace)
     events: list[dict[str, Any]] = []
+    tail_truncated = False
     if jpath.is_file():
-        for raw_line in jpath.read_text(encoding="utf-8", errors="replace").splitlines():
+        file_size = jpath.stat().st_size
+        tail_truncated = file_size > tail_bytes
+        offset = max(0, file_size - tail_bytes)
+        with open(jpath, "rb") as handle:
+            if offset > 0:
+                handle.seek(offset)
+            chunk = handle.read().decode("utf-8", errors="replace")
+        raw_lines = chunk.splitlines()
+        if offset > 0 and raw_lines:
+            raw_lines = raw_lines[1:]
+        for raw_line in raw_lines:
             stripped = raw_line.strip()
             if not stripped:
                 continue
@@ -396,6 +438,7 @@ def read_workspace_journal_status(resolved_workspace: Path) -> dict[str, Any]:
         "workspace": str(resolved_workspace),
         "journal_path": str(jpath),
         "event_count": len(events),
+        "tail_truncated": tail_truncated,
         "durable_sessions": durable_sessions,
         "latest_event": latest,
     }
@@ -408,6 +451,30 @@ def _extract_result_text(result: Any) -> str:
     return str(result or "")
 
 
+def _is_http_request_active() -> bool:
+    try:
+        get_http_request()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _extract_session_id(
+    headers: Mapping[str, str],
+    meta: Mapping[str, Any],
+    context: MiddlewareContext[Any],
+) -> str:
+    lower_h = {str(k).lower(): str(v).strip() for k, v in headers.items() if v}
+    if lower_h.get("mcp-session-id"):
+        return lower_h["mcp-session-id"]
+    lower_m = {str(k).lower(): str(v).strip() for k, v in meta.items() if v}
+    if lower_m.get("mcp-session-id") or lower_m.get("session_id"):
+        return lower_m.get("mcp-session-id") or lower_m.get("session_id", "")
+    fc = getattr(context, "fastmcp_context", None)
+    sid = getattr(fc, "session_id", None) if fc is not None else None
+    return str(sid).strip() if sid else ""
+
+
 class AuthzMiddleware(Middleware):
     """Fail-closed bearer authn, workspace containment, quota, and per-workspace lock middleware."""
 
@@ -416,18 +483,32 @@ class AuthzMiddleware(Middleware):
         *,
         workspace_allowlist: Sequence[str | Path],
         bearer_token: str | None,
+        authz_mode: str = "read_verify_only",
         rpm_limit: int = DEFAULT_RPM_LIMIT,
         hourly_token_limit: int = DEFAULT_HOURLY_TOKEN_LIMIT,
         quota_tracker: SlidingWindowQuotaTracker | None = None,
         header_provider: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
+        if authz_mode not in VALID_AUTHZ_MODES:
+            raise ValueError(f"Invalid authz_mode '{authz_mode}'")
         self.workspace_allowlist = tuple(str(p) for p in workspace_allowlist)
         self._expected_token = bearer_token
+        self.authz_mode = authz_mode
         self.quota_tracker = quota_tracker or SlidingWindowQuotaTracker(
             rpm_limit=rpm_limit,
             hourly_token_limit=hourly_token_limit,
         )
+        self._has_custom_header_provider = header_provider is not None
         self._header_provider = header_provider or (lambda: get_http_headers(include_all=True))
+
+    async def on_request(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
+        if self._has_custom_header_provider or _is_http_request_active():
+            headers = self._header_provider() or {}
+            meta = _extract_meta_mapping(context)
+            presented = extract_bearer_token(headers=headers, meta=meta)
+            if not verify_bearer_token(presented, self._expected_token):
+                raise ToolError("Unauthorized: missing or invalid bearer token")
+        return await call_next(context)
 
     async def on_call_tool(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
         headers = self._header_provider() or {}
@@ -436,6 +517,10 @@ class AuthzMiddleware(Middleware):
         if not verify_bearer_token(presented, self._expected_token):
             raise ToolError("Unauthorized: missing or invalid bearer token")
 
+        tool_name = getattr(context.message, "name", "")
+        if tool_name == "yani_gated_execute" and self.authz_mode == "read_verify_only":
+            raise ToolError("Forbidden: authz_mode='read_verify_only' prohibits gated execution")
+
         raw_args = getattr(context.message, "arguments", None) or {}
         if not isinstance(raw_args, Mapping):
             raise ToolError("Forbidden: tool arguments must be a mapping")
@@ -443,7 +528,9 @@ class AuthzMiddleware(Middleware):
         raw_workspace = raw_args.get("workspace") or raw_args.get("workspace_path") or ""
         resolved_ws = resolve_allowed_workspace(str(raw_workspace), self.workspace_allowlist)
 
-        client_id = hashlib.sha256((presented or "").encode("utf-8")).hexdigest()[:16]
+        tok_hash = hashlib.sha256((presented or "").encode("utf-8")).hexdigest()[:16]
+        session_id = _extract_session_id(headers, meta, context)
+        client_id = f"{tok_hash}:{session_id}" if session_id else tok_hash
         input_tokens = estimate_tokens(json.dumps(dict(raw_args), sort_keys=True, default=str))
         self.quota_tracker.check_and_consume(client_id, input_tokens)
 

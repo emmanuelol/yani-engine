@@ -7,6 +7,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "install.sh"
 SAFETY_TOML = REPO_ROOT / "policies" / "yani-safety.toml"
@@ -355,6 +357,7 @@ def test_real_policies_fastmcp_server_defaults_and_config_loader(tmp_path, monke
     assert fm["bearer_token_env"] == "YANI_MCP_TOKEN"
     assert fm["rpm_limit"] == 30
     assert fm["hourly_token_limit"] == 250000
+    assert fm["max_new_content_bytes"] == 1048576
 
     monkeypatch.setenv("YANI_MCP_TOKEN", "test-secret-token")
     cfg = FastMcpServerConfig.from_repo(REPO_ROOT)
@@ -362,12 +365,115 @@ def test_real_policies_fastmcp_server_defaults_and_config_loader(tmp_path, monke
     assert cfg.expose_gated_execute is False
     assert cfg.rpm_limit == 30
     assert cfg.hourly_token_limit == 250000
+    assert cfg.max_new_content_bytes == 1048576
     assert cfg.bearer_token == "test-secret-token"
 
     # Fallback to ENGINE_ROOT when tmp_path has no policies/yani-safety.toml
     fallback_cfg = FastMcpServerConfig.from_repo(tmp_path)
     assert fallback_cfg.expose_gated_execute is False
     assert fallback_cfg.rpm_limit == 30
+
+    with pytest.raises(ValueError, match="authz_mode"):
+        FastMcpServerConfig(authz_mode="allow_all")
+
+    explicit_ro = FastMcpServerConfig(expose_gated_execute=True, authz_mode="read_verify_only")
+    assert explicit_ro.authz_mode == "read_verify_only"
+
+
+def test_bind_unix_socket_liveness_probe_and_journal_tail_read(tmp_path):
+    import socket as _socket
+
+    from yani_engine.core.mcp_authz import (
+        bind_unix_socket,
+        read_workspace_journal_status,
+    )
+
+    sock_path = tmp_path / ".yani" / "mcp.sock"
+    live_sock = bind_unix_socket(sock_path)
+    try:
+        # Second bind while first server is listening must fail closed
+        with pytest.raises(PermissionError, match="active"):
+            bind_unix_socket(sock_path)
+    finally:
+        live_sock.close()
+
+    # Stale socket (closed listener) can be reclaimed safely
+    reclaimed = bind_unix_socket(sock_path)
+    reclaimed.close()
+
+    # Tail-read > 100 KB journal without reading entire file
+    ws = tmp_path / "ws"
+    (ws / ".yani").mkdir(parents=True)
+    jpath = ws / ".yani" / "journal.jsonl"
+    big_pad = "x" * 200
+    with open(jpath, "w", encoding="utf-8") as f:
+        for i in range(600):
+            f.write(json.dumps({"seq": i, "pad": big_pad}) + "\n")
+
+    status = read_workspace_journal_status(ws)
+    assert status["tail_truncated"] is True
+    assert status["latest_event"]["seq"] == 599
+    assert _socket.AF_UNIX is not None
+
+
+@pytest.mark.asyncio
+async def test_authz_middleware_enforces_authz_mode_and_session_quota_and_on_request(tmp_path):
+    from types import SimpleNamespace
+
+    from fastmcp.exceptions import ToolError
+
+    from yani_engine.core.mcp_authz import AuthzMiddleware, SlidingWindowQuotaTracker
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    headers_state = {"authorization": "Bearer tok-1", "mcp-session-id": "sess-a"}
+    tracker = SlidingWindowQuotaTracker(rpm_limit=2, hourly_token_limit=250_000)
+    mw = AuthzMiddleware(
+        workspace_allowlist=(str(ws),),
+        bearer_token="tok-1",
+        authz_mode="read_verify_only",
+        quota_tracker=tracker,
+        header_provider=lambda: headers_state,
+    )
+
+    # on_request denies unauthenticated HTTP/header-backed list_tools
+    headers_state["authorization"] = "Bearer wrong"
+    req_ctx = SimpleNamespace(method="tools/list", message=SimpleNamespace())
+    with pytest.raises(ToolError, match="Unauthorized"):
+        await mw.on_request(req_ctx, lambda ctx: None)
+
+    # Valid token allows on_request
+    headers_state["authorization"] = "Bearer tok-1"
+    called = []
+
+    async def ok_next(ctx):
+        called.append(True)
+        return []
+
+    await mw.on_request(req_ctx, ok_next)
+    assert called == [True]
+
+    # authz_mode='read_verify_only' blocks yani_gated_execute even with valid token
+    gated_ctx = SimpleNamespace(
+        message=SimpleNamespace(name="yani_gated_execute", arguments={"workspace": str(ws)}),
+        fastmcp_context=None,
+    )
+    with pytest.raises(ToolError, match="read_verify_only"):
+        await mw.on_call_tool(gated_ctx, ok_next)
+
+    # Separate mcp-session-id gets separate RPM window under shared token
+    read_ctx = SimpleNamespace(
+        message=SimpleNamespace(name="yani_journal_status", arguments={"workspace": str(ws)}),
+        fastmcp_context=None,
+    )
+    await mw.on_call_tool(read_ctx, ok_next)
+    await mw.on_call_tool(read_ctx, ok_next)
+    with pytest.raises(ToolError, match="Rate limit"):
+        await mw.on_call_tool(read_ctx, ok_next)
+
+    headers_state["mcp-session-id"] = "sess-b"
+    await mw.on_call_tool(read_ctx, ok_next)
 
 
 def test_pyproject_and_requirements_pin_fastmcp():
