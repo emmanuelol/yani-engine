@@ -1,13 +1,17 @@
 import ast
 import asyncio
 import json
+import logging
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from yani_engine.core.mcp_policy import (
     DEFAULT_SPAN_BUDGETS_MS,
+    ENGINE_ROOT,
+    FailMode,
     McpPolicyGuard,
     SpanBudgetClass,
 )
@@ -18,6 +22,8 @@ from yani_engine.core.state import (
 )
 from yani_engine.core.telemetry import record_consensus_disagreement
 from yani_engine.core.types import DependencyGraphError
+
+logger = logging.getLogger(__name__)
 
 _PLAIN_LSP_REF_RE = re.compile(r"^(?:file://)?(.+?):(\d+)(?::\d+)?(?:\s.*)?$")
 
@@ -162,38 +168,75 @@ class WavePlanner:
         start_at_index: int = 0,
         mcp_sessions: dict | None = None,
         lsp_enabled: bool = False,
+        repo_root: Path | None = None,
+        policy_guard: McpPolicyGuard | None = None,
     ):
         self.start_at_index = start_at_index
         self._impact_cache: dict[str, str] = {}  # Cache impact outputs per file
         self.mcp_sessions = mcp_sessions or {}
         self.lsp_enabled = lsp_enabled
+        self.repo_root: Path = (repo_root or Path.cwd()).resolve()
+        self.policy_guard = policy_guard
+        self.impact_degraded: bool = False
+
+    def _is_codegraph_required(self) -> bool:
+        guard = self.policy_guard or McpPolicyGuard.from_repo(ENGINE_ROOT)
+        policy = guard.get_policy("codegraph")
+        return policy is None or (policy.enabled and policy.fail_mode == FailMode.FAIL_CLOSED)
 
     async def _get_file_impact(self, file_path: str) -> str:
         """Fetches and caches CodeGraph impact output once per file."""
         if file_path in self._impact_cache:
             return self._impact_cache[file_path]
 
+        errors: list[str] = []
         if "codegraph" in self.mcp_sessions:
             try:
-                res = await self.mcp_sessions["codegraph"].call_tool("codegraph_impact", arguments={"file_path": file_path})
+                res = await self.mcp_sessions["codegraph"].call_tool(
+                    "codegraph_impact",
+                    arguments={"file_path": file_path},
+                )
                 if res and res.content:
                     output = res.content[0].text
                     self._impact_cache[file_path] = output
                     return output
-            except Exception:
-                pass
+            except Exception as exc:
+                self.impact_degraded = True
+                logger.warning("CodeGraph MCP impact failed for %s: %s", file_path, exc)
+                errors.append(f"mcp: {exc}")
 
-        if os.path.exists(".codegraph"):
+        if (self.repo_root / ".codegraph").exists():
+            cg_bin = shutil.which("codegraph")
+            cmd = (
+                [cg_bin, "impact", file_path]
+                if cg_bin
+                else [
+                    "npx",
+                    "--no-install",
+                    "--package=@colbymchenry/codegraph@1.6.7",
+                    "codegraph",
+                    "impact",
+                    file_path,
+                ]
+            )
             try:
                 stdout_str = await execute_impact_analysis_safe(
-                    ["npx", "--yes", "--package=@colbymchenry/codegraph", "codegraph", "impact", file_path],
-                    timeout=get_dynamic_timeout()
+                    cmd,
+                    timeout=get_dynamic_timeout(),
                 )
                 self._impact_cache[file_path] = stdout_str
                 return stdout_str
-            except Exception:
-                pass
-        self._impact_cache[file_path] = ""
+            except Exception as exc:
+                self.impact_degraded = True
+                logger.warning("CodeGraph CLI impact failed for %s: %s", file_path, exc)
+                errors.append(f"cli: {exc}")
+
+        if errors and self._is_codegraph_required():
+            raise DependencyGraphError(
+                f"CodeGraph impact failed for {file_path} (fail-closed): {'; '.join(errors)}"
+            )
+        if errors:
+            return ""
         return ""
 
     async def compute_consensus_blast_radius(
@@ -273,7 +316,7 @@ class WavePlanner:
 
     async def _files_are_import_coupled(self, file_a: str, file_b: str) -> bool:
         """Check if file_a imports file_b or vice versa using cached impact or Python AST."""
-        if os.path.exists(".codegraph") or "codegraph" in self.mcp_sessions:
+        if (self.repo_root / ".codegraph").exists() or "codegraph" in self.mcp_sessions:
             impact_a = await self._get_file_impact(file_a)
             if file_b in impact_a:
                 return True
@@ -285,10 +328,10 @@ class WavePlanner:
         # Fallback shallow AST logic...
         try:
             for src, target in [(file_a, file_b), (file_b, file_a)]:
-                if not os.path.exists(src) or not src.endswith(".py"):
+                src_path = Path(src) if Path(src).is_absolute() else (self.repo_root / src)
+                if not src_path.is_file() or src_path.suffix != ".py":
                     continue
-                with open(src, "r", encoding="utf-8") as f:
-                    tree = ast.parse(f.read())
+                tree = ast.parse(src_path.read_text(encoding="utf-8"))
                 target_module = os.path.splitext(os.path.basename(target))[0]
                 target_dotpath = target.replace("/", ".").replace(".py", "")
                 for node in ast.walk(tree):
@@ -347,6 +390,8 @@ class WavePlanner:
                                 file_path=task_file,
                                 lsp_enabled=self.lsp_enabled
                                 or ("mcp_language_server" in self.mcp_sessions),
+                                repo_root=self.repo_root,
+                                policy_guard=self.policy_guard,
                             )
                             if consensus.blocked:
                                 raise DependencyGraphError(

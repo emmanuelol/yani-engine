@@ -282,4 +282,57 @@ async def test_table_insertion_ignores_stray_pipes(tmp_path):
         os.chdir(original_cwd)
 
 
+def test_read_workspace_journal_status_bounded_tail_read_10k_lines(tmp_path, monkeypatch):
+    import builtins
+    import json
+
+    from yani_engine.core.mcp_authz import (
+        DEFAULT_JOURNAL_TAIL_BYTES,
+        read_workspace_journal_status,
+    )
+
+    ws = tmp_path / "ws"
+    (ws / ".yani").mkdir(parents=True)
+    jpath = ws / ".yani" / "journal.jsonl"
+    pad = "X" * 120
+    with open(jpath, "w", encoding="utf-8") as handle:
+        for i in range(10_000):
+            handle.write(json.dumps({"seq": i, "pad": pad}) + "\n")
+
+    total_size = jpath.stat().st_size
+    assert total_size > 1_000_000
+
+    seek_offsets: list[int] = []
+    bytes_read: list[int] = []
+    real_open = builtins.open
+
+    def tracked_open(file, mode="r", *args, **kwargs):
+        f = real_open(file, mode, *args, **kwargs)
+        if str(file) == str(jpath) and "rb" in str(mode):
+            orig_seek = f.seek
+            orig_read = f.read
+
+            def wrapped_seek(offset, *s_args):
+                seek_offsets.append(offset)
+                return orig_seek(offset, *s_args)
+
+            def wrapped_read(*r_args):
+                chunk = orig_read(*r_args)
+                bytes_read.append(len(chunk))
+                return chunk
+
+            f.seek = wrapped_seek
+            f.read = wrapped_read
+        return f
+
+    monkeypatch.setattr(builtins, "open", tracked_open)
+    status = read_workspace_journal_status(ws)
+
+    assert status["tail_truncated"] is True
+    assert status["latest_event"]["seq"] == 9999
+    assert status["event_count"] < 1000
+    assert seek_offsets and seek_offsets[0] > 1_000_000
+    assert sum(bytes_read) <= DEFAULT_JOURNAL_TAIL_BYTES
+
+
 

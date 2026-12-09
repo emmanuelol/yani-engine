@@ -337,4 +337,85 @@ async def test_wave_planner_enforces_consensus_blocked_and_policy_lsp_enabled(tm
         await planner_blocked.get_pending_waves()
 
 
+@pytest.mark.asyncio
+async def test_planner_get_file_impact_pinned_repo_root_and_fail_closed_degradation(
+    tmp_path, caplog, monkeypatch
+):
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from yani_engine.core.mcp_policy import FailMode, McpPolicyGuard, McpServerPolicy
+    from yani_engine.core.planner import WavePlanner
+    from yani_engine.core.types import DependencyGraphError
+
+    launch_cwd = tmp_path / "launch_cwd"
+    launch_cwd.mkdir()
+    ws = tmp_path / "ws"
+    (ws / ".codegraph").mkdir(parents=True)
+    monkeypatch.chdir(launch_cwd)
+
+    seen_cmds = []
+
+    async def fake_exec(cmd, timeout=None):
+        seen_cmds.append(list(cmd))
+        return "impacted: caller.py"
+
+    # 1. Uses repo_root (not CWD) + shutil.which when codegraph present, or pinned npx --no-install when absent
+    with (
+        patch("yani_engine.core.planner.execute_impact_analysis_safe", side_effect=fake_exec),
+        patch("yani_engine.core.planner.shutil.which", return_value=None),
+    ):
+        planner = WavePlanner(repo_root=ws)
+        out = await planner._get_file_impact("app.py")
+    assert "caller.py" in out
+    assert seen_cmds[-1] == [
+        "npx",
+        "--no-install",
+        "--package=@colbymchenry/codegraph@1.6.7",
+        "codegraph",
+        "impact",
+        "app.py",
+    ]
+    assert "--yes" not in seen_cmds[-1]
+
+    with (
+        patch("yani_engine.core.planner.execute_impact_analysis_safe", side_effect=fake_exec),
+        patch("yani_engine.core.planner.shutil.which", return_value="/usr/local/bin/codegraph"),
+    ):
+        planner_bin = WavePlanner(repo_root=ws)
+        await planner_bin._get_file_impact("app.py")
+    assert seen_cmds[-1] == ["/usr/local/bin/codegraph", "impact", "app.py"]
+
+    # 2. Policy-required fail_closed codegraph failure logs + sets impact_degraded + raises without caching ""
+    fail_sess = SimpleNamespace(call_tool=AsyncMock(side_effect=RuntimeError("cg down")))
+    guard_closed = McpPolicyGuard(
+        policies={
+            "codegraph": McpServerPolicy(server="codegraph", fail_mode=FailMode.FAIL_CLOSED, enabled=True)
+        },
+        lockfile_hashes={},
+    )
+    planner_fc = WavePlanner(mcp_sessions={"codegraph": fail_sess}, repo_root=ws, policy_guard=guard_closed)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(DependencyGraphError):
+            await planner_fc._get_file_impact("broken.py")
+    assert planner_fc.impact_degraded is True
+    assert "broken.py" not in planner_fc._impact_cache
+    assert any("impact" in r.message.lower() for r in caplog.records)
+
+    # 3. Fail-open policy logs degradation + sets impact_degraded without caching empty string failure
+    guard_open = McpPolicyGuard(
+        policies={
+            "codegraph": McpServerPolicy(server="codegraph", fail_mode=FailMode.FAIL_OPEN, enabled=True)
+        },
+        lockfile_hashes={},
+    )
+    planner_fo = WavePlanner(mcp_sessions={"codegraph": fail_sess}, repo_root=tmp_path / "empty_ws", policy_guard=guard_open)
+    with caplog.at_level(logging.WARNING):
+        res_open = await planner_fo._get_file_impact("soft_fail.py")
+    assert res_open == ""
+    assert planner_fo.impact_degraded is True
+    assert "soft_fail.py" not in planner_fo._impact_cache
+
+
 
