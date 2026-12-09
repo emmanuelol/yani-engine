@@ -338,3 +338,46 @@ def test_verify_mcp_hashes_rejects_floating_docker_tags_and_empty_lockfile(tmp_p
     hash_errors = verify_mcp_hashes.check_hashes(lockfile_path=empty_lock, local_only=True)
     assert hash_errors
     assert "zero" in "\n".join(hash_errors).lower() or "empty" in "\n".join(hash_errors).lower()
+
+
+def test_real_policies_fastmcp_server_defaults_and_config_loader(tmp_path, monkeypatch):
+    from yani_engine.core.mcp_authz import FastMcpServerConfig
+
+    safety = tomllib.loads(SAFETY_TOML.read_text(encoding="utf-8"))
+    fm = safety["fastmcp_server"]
+    assert fm["transport"] == "stdio"
+    assert fm["host"] == "127.0.0.1"
+    assert fm["port"] == 8765
+    assert fm["socket_path"] == "~/.yani/mcp.sock"
+    assert fm["authz_mode"] == "read_verify_only"
+    assert fm["expose_gated_execute"] is False
+    assert fm["workspace_allowlist"] == []
+    assert fm["bearer_token_env"] == "YANI_MCP_TOKEN"
+    assert fm["rpm_limit"] == 30
+    assert fm["hourly_token_limit"] == 250000
+
+    monkeypatch.setenv("YANI_MCP_TOKEN", "test-secret-token")
+    cfg = FastMcpServerConfig.from_repo(REPO_ROOT)
+    assert cfg.host == "127.0.0.1"
+    assert cfg.expose_gated_execute is False
+    assert cfg.rpm_limit == 30
+    assert cfg.hourly_token_limit == 250000
+    assert cfg.bearer_token == "test-secret-token"
+
+    # Fallback to ENGINE_ROOT when tmp_path has no policies/yani-safety.toml
+    fallback_cfg = FastMcpServerConfig.from_repo(tmp_path)
+    assert fallback_cfg.expose_gated_execute is False
+    assert fallback_cfg.rpm_limit == 30
+
+
+def test_pyproject_and_requirements_pin_fastmcp():
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = pyproject["project"]["dependencies"]
+    assert any(d.startswith("fastmcp==") for d in deps), f"fastmcp not pinned in pyproject.toml: {deps}"
+    req_lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert any(line.startswith("fastmcp==") for line in req_lines), "fastmcp not pinned in requirements.txt"
+

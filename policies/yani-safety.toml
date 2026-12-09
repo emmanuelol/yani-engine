@@ -129,7 +129,14 @@ default_profile_schema_max_tokens = 3933
 transport = "stdio"
 host = "127.0.0.1"
 port = 8765
+socket_path = "~/.yani/mcp.sock"
 authz_mode = "read_verify_only"
+expose_gated_execute = false
+workspace_allowlist = []
+bearer_token_env = "YANI_MCP_TOKEN"
+rpm_limit = 30
+hourly_token_limit = 250000
+audit_in_sandbox = false
 
 # --- Legacy Tier 2 Gemini CLI Extension Rules (destructive commands only) ---
 
