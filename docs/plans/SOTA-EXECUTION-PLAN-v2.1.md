@@ -15,7 +15,8 @@
 | **Phase 4** | Zero-Trust MCP Supply Chain, Pinned Profiles & CI Verification | T28–T31 | Done (static hardening completed in T36–T44) | `4 / 4` |
 | **Phase 5** | `yani-mcp` FastMCP Read/Verify Facade & Authz-Hardened Gated Execute | T32–T35 | Done | `4 / 4` |
 | **Phase 5 Remediation** | Engine Parity, Supply-Chain Lockfile, QA Gaps & Release Hardening | T36–T51 | Done | `16 / 16` |
-| **Total** | | **T1–T51** | **100%** | **`51 / 51`** |
+| **DOC-01** | `README.md` & ADR-004 Reconciliation with v1.0.1 Runtime | T52–T61 | Done | `10 / 10` |
+| **Total** | | **T1–T61** | **100%** | **`61 / 61`** |
 
 ### Quick Checklist
 
@@ -77,6 +78,17 @@
   - [x] Task 49: Offload Ephemeral Sandbox Copy Off Event Loop (Downgraded: Regression Check)
   - [x] Task 50: Unify Gitleaks `dir` Scan Mode Across Facade Audit Paths
   - [x] Task 51: Guard Sub-Marker `bound_output` Limits Without Slicing `artifact_ref`
+- **DOC-01 — README & ADR Reconciliation (`v1.0.1`, `T52–T61`):**
+  - [x] Task 52: Refresh Test-Count Badge & Verification Section
+  - [x] Task 53: Rewrite Blast-Radius Model to `|AST ∪ LSP|` Consensus
+  - [x] Task 54: Update Circuit-Breaker Pillar to Pinned Runtime & Per-Call Enforcement
+  - [x] Task 55: Reconcile OpenTelemetry Metrics with `telemetry.py`
+  - [x] Task 56: Add Zero-Trust MCP Supply Chain Pillar
+  - [x] Task 57: Add Plane-C Deterministic Gates Pillar
+  - [x] Task 58: Add `yani serve-mcp` Facade Quickstart
+  - [x] Task 59: Update Architecture Diagram, Tradeoffs Links & Release Badge
+  - [x] Task 60: Record Static Poisoning-Walker Deviation in ADR-004 & Plan
+  - [x] Task 61: Final Documentation Gate, Bundle Resync & Commit
 
 ---
 
@@ -511,7 +523,8 @@ Phase 5 exposes `yani_engine/mcp_server.py` (FastMCP) on top of the modules hard
 Engine-runtime Plane-B parity, fail-closed circuit/pin enforcement, static CI supply-chain scanning, `.gitleaks.toml` / `_gate_core.py` `.yani` scoping, lockfile synchronization (`uv.lock`), session-scoped quota tests, QA micro-task closures (`M-01`..`M-05`), and v1.0.1 bundle verification (completed via `R-01`..`R-06` and `M-01`..`M-05` before merge to `main`):
 
 - **Engine Plane-B & Breakers (T36–T41):** `connect_mcp` delegates `codegraph` + `mcp_language_server` to `connect_plane_b_sessions` with pinned `context7@4.9.7`, enforces per-call `PersistentCircuitBreaker` checks and unified `fail_closed` timeouts in both `invoke_mcp_tool` and `mcp_wrapper`, pins `WavePlanner._get_file_impact`, locks `lsp:mcp_language_server` in `.mcp.hashes.json` without `require_lockfile_pin=False` or bare-server hash fallbacks.
-- **Plane-C & CI Hygiene (T42–T45):** `.gitleaks.toml` and `_gate_core.py` exclude `.yani`/`.git` before evidence offload (3-way parity synced); CI replaces `snyk-agent-scan --dangerously-run-mcp-servers` with zero-execution `--scan-poisoning`, live LSP pin deps, and `uv lock --check`; `docs/02-configuration.md` and `README.md` document the `stdio` (`tools/list` local trusted) vs HTTP (`on_request` gated) authz boundary.
+- **Plane-C & CI Hygiene (T42–T45, T60 Deviation Note):** `.gitleaks.toml` and `_gate_core.py` exclude `.yani`/`.git` before evidence offload (3-way parity synced). **T43/R-04 deviation (recorded in [ADR-004](../adrs/ADR-004-four-plane-mcp-and-token-budgets.md)):** CI intentionally uses the static zero-execution `scripts/verify_mcp_hashes.py --scan-poisoning` walker **instead of** third-party `mcp-scan` / `snyk-agent-scan --dangerously-run-mcp-servers` to eliminate unvetted server execution, avoid extra external scanner dependencies, and keep offline determinism with fail-closed non-zero exit. CI also installs live LSP pin deps (`mcp-language-server@v0.1.1`, `basedpyright==1.40.2`) and runs `uv lock --check`; `docs/02-configuration.md` and `README.md` document the `stdio` (`tools/list` local trusted) vs HTTP (`on_request` gated) authz boundary.
+- **DOC-01 README & ADR Reconciliation (`T52–T61`):** Reconciled `README.md` with the v1.0.1 runtime (`339` tests, `|AST ∪ LSP|` consensus on `SymbolRef`, pinned/which MCP + per-call circuit breakers, all 11 `telemetry.py` metrics, Supply-Chain & Plane-C pillars, `yani serve-mcp` quickstart, architecture graph, `v1.0.1` badge, ADR-004 & Accepted Risks links) and codified the `--scan-poisoning` deviation contract in `ADR-004` + `tests/test_adr_contracts.py`.
 - **Release & Offline Container Gate (T46–T47):** Synchronized 5-manifest version SSOT (`1.0.1`), `uv.lock`, `ROADMAP.md`, `claude-plugin/` bundle, and rebuilt offline `Dockerfile.test` gate (`uv lock --check --offline`, parity, bundle, frontmatter, pins, poisoning, plugin validate, `ruff check .`, `pytest -v`).
 - **QA Audit Micro-Tasks (T48–T51):**
   - **T48 (`M-01`):** `WavePlanner.compute_consensus_blast_radius` (`yani_engine/core/planner.py`) raises `DependencyGraphError` fail-closed when `codegraph` is policy-enabled and absent, or sets explicit `ast_degraded=True` flag when policy-disabled.

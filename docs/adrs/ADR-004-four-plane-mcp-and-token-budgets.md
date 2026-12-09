@@ -30,3 +30,8 @@ We partition all execution into four orthogonal planes (**Plane A**, **Plane B**
 4. **Byte-Stable Worker Tool Arrays**: Worker tool arrays and static system prefixes are byte-stable per wave to preserve provider prompt cache hits.
 5. **Append-Only O(1) Waves**: Waves are append-only with $O(1)$ context per worker; raw tool/gate outputs are offloaded to `.yani/evidence/` and only bounded summaries enter worker context.
 6. **Zero-Trust MCP Supply Chain**: Third-party MCP surfaces are version-pinned and runtime-hash-pinned in `.mcp.hashes.json` (covering sorted tools and surface-shaping env vars), verified unconditionally on connect and `tools/list` notifications via `McpPolicyGuard`.
+
+### Supply-Chain CI Gate Deviation (`T43` / `R-04` / `T60`)
+CI (`mcp-supply-chain` in `.github/workflows/ci.yml`) enforces `scripts/verify_mcp_hashes.py --scan-poisoning` (homegrown, static, zero-execution walker over `.mcp.json`, `claude-plugin/.mcp.json`, `gemini-extension.json`, `profiles/*.mcp.json`, `tests/fixtures/mcp_tools_list.json`, and `skills/*/SKILL.md`) **instead of** third-party `mcp-scan` / `snyk-agent-scan` (`--dangerously-run-mcp-servers`).
+- **Rationale**: Zero third-party MCP server execution in CI, deterministic offline repeatability, and zero external scanner supply-chain dependency.
+- **Fail-Closed Contract**: `--scan-poisoning` exits non-zero on bidirectional/zero-width Unicode controls, prompt-injection/exfiltration patterns, unpinned specs (`-y`/`--yes`/`@latest`), forbidden shell/downloader commands, shell metacharacters, or inline `-c`/`-e` arguments.
