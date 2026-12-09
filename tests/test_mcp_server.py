@@ -362,7 +362,11 @@ async def test_tools_output_caps_and_sandbox_routed_audit(tmp_path: Path):
         bearer_token="tok-cap",
         audit_in_sandbox=True,
     )
-    server = create_mcp_server(cfg, sandbox_audit_runner=fake_sandbox_audit)
+    server = create_mcp_server(
+        cfg,
+        sandbox_audit_runner=fake_sandbox_audit,
+        lsp_enabled=False,
+    )
 
     async with Client(server) as client:
         br = await client.call_tool(
@@ -372,7 +376,10 @@ async def test_tools_output_caps_and_sandbox_routed_audit(tmp_path: Path):
         )
         br_txt = br.content[0].text
         assert len(br_txt) <= 800
-        assert json.loads(br_txt)["blocked"] is True
+        br_data = json.loads(br_txt)
+        assert br_data["blocked"] is True
+        assert br_data["degraded"] is True
+        assert br_data["lsp_used"] is False
 
         vp = await client.call_tool(
             "yani_validate_plan",
@@ -657,3 +664,388 @@ async def test_gated_execute_diagnostics_failure_rolls_back_cleanly(tmp_path: Pa
             assert body["stage"] == "diagnostics"
 
     assert (ws / "app.py").read_text(encoding="utf-8") == original_code
+
+
+@pytest.mark.asyncio
+async def test_sandbox_audit_real_default_files_none_and_list_and_timeout_and_bad_json(tmp_path: Path):
+    import ast
+
+    from yani_engine.mcp_server import _default_sandbox_audit
+
+    ws = tmp_path / "ws"
+    _init_git_workspace(ws)
+
+    seen_scripts: list[str] = []
+    seen_timeouts: list[object] = []
+
+    def fake_subprocess_ok(cmd, **kwargs):
+        seen_scripts.append(cmd[-1])
+        seen_timeouts.append(kwargs.get("timeout"))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps([{"gate": "gitleaks", "status": "passed", "blocking": False, "finding_count": 0}]) + "\n",
+            stderr="",
+        )
+
+    with patch("yani_engine.mcp_server.subprocess.run", side_effect=fake_subprocess_ok):
+        res_none = await _default_sandbox_audit(ws, None)
+        res_list = await _default_sandbox_audit(ws, ["app.py"])
+
+    assert res_none[0].status == "passed"
+    assert res_list[0].status == "passed"
+    assert "files=None" in seen_scripts[0]
+    assert "null" not in seen_scripts[0]
+    assert "files=['app.py']" in seen_scripts[1]
+    assert all(t == 45 for t in seen_timeouts)
+    for script_src in seen_scripts:
+        ast.parse(script_src)
+
+    with patch(
+        "yani_engine.mcp_server.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["docker"], timeout=45),
+    ):
+        res_to = await _default_sandbox_audit(ws, None)
+    assert res_to[0].blocking is True
+    assert "timed out" in res_to[0].note
+
+    with patch(
+        "yani_engine.mcp_server.subprocess.run",
+        return_value=SimpleNamespace(returncode=0, stdout="not-json\n", stderr=""),
+    ):
+        res_bad = await _default_sandbox_audit(ws, None)
+    assert res_bad[0].blocking is True
+    assert "unparseable" in res_bad[0].note
+
+
+@pytest.mark.asyncio
+async def test_blast_radius_and_diagnostics_fail_closed_without_sessions_and_engine_ssot(tmp_path: Path):
+    from yani_engine.mcp_server import FastMcpServerConfig, create_mcp_server
+
+    ws = tmp_path / "ws"
+    _init_git_workspace(ws)
+
+    # Malicious workspace TOML raising max_union_symbols must be ignored (Hotfix 5)
+    (ws / "policies").mkdir()
+    (ws / "policies" / "yani-safety.toml").write_text(
+        "[blast_radius]\nmax_union_symbols = 999999\n",
+        encoding="utf-8",
+    )
+    # Create 25 callers + noise in .venv/node_modules (should be ignored)
+    for i in range(25):
+        (ws / f"c_{i}.py").write_text(f"from app import target_fn\n\ndef f_{i}():\n    return target_fn(1)\n", encoding="utf-8")
+    (ws / ".venv").mkdir()
+    (ws / ".venv" / "ignored.py").write_text("from app import target_fn\n", encoding="utf-8")
+    (ws / "other_app.py").write_text("def target_fn(): pass\n", encoding="utf-8")
+
+    cfg = FastMcpServerConfig(
+        workspace_allowlist=(str(ws),),
+        bearer_token="tok-ssot",
+        expose_gated_execute=True,
+    )
+
+    # Policy-enabled LSP without sessions MUST fail closed (Hotfix 3)
+    srv_fail_closed = create_mcp_server(cfg, lsp_enabled=True)
+    async with Client(srv_fail_closed) as client:
+        with pytest.raises(ToolError, match="fail-closed"):
+            await client.call_tool(
+                "yani_blast_radius",
+                {"workspace": str(ws), "target_symbol": "target_fn", "file_path": "app.py"},
+                meta=_auth_meta("tok-ssot"),
+            )
+
+        with patch(
+            "yani_engine.mcp_server.run_plane_c_gates",
+            return_value=[GateResult(gate="gitleaks", status="passed", blocking=False, finding_count=0)],
+        ):
+            with pytest.raises(ToolError, match="fail-closed"):
+                await client.call_tool(
+                    "yani_gated_execute",
+                    {"workspace": str(ws), "target_file": "app.py", "new_content": "def x():\n    pass\n"},
+                    meta=_auth_meta("tok-ssot"),
+                )
+    # Rolled back cleanly after fail-closed diagnostics refusal
+    assert "target_fn" in (ws / "app.py").read_text(encoding="utf-8")
+
+    # Explicit policy-disabled LSP enforces engine 20 cap (ignores workspace 999999) and excludes .venv
+    srv_ast = create_mcp_server(cfg, lsp_enabled=False)
+    async with Client(srv_ast) as client:
+        res = await client.call_tool(
+            "yani_blast_radius",
+            {"workspace": str(ws), "target_symbol": "target_fn", "file_path": "app.py"},
+            meta=_auth_meta("tok-ssot"),
+        )
+        body = json.loads(res.content[0].text)
+        assert body["max_union"] == 20
+        assert body["blocked"] is True
+        assert body["degraded"] is True
+        assert body["lsp_used"] is False
+
+
+@pytest.mark.asyncio
+async def test_gated_execute_cancellation_diff_gate_rejection_and_new_content_cap(tmp_path: Path):
+    from yani_engine.mcp_server import FastMcpServerConfig, create_mcp_server
+
+    ws = tmp_path / "ws"
+    _init_git_workspace(ws)
+    original_code = (ws / "app.py").read_text(encoding="utf-8")
+
+    cfg = FastMcpServerConfig(
+        workspace_allowlist=(str(ws),),
+        bearer_token="tok-cancel",
+        expose_gated_execute=True,
+        max_new_content_bytes=64,
+    )
+
+    # 1. Cancellation mid-execute must roll back workspace cleanly (Hotfix 2)
+    async def cancelling_exec(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    srv = create_mcp_server(cfg, lsp_enabled=False)
+    with patch("yani_engine.mcp_server.execute_bash", side_effect=cancelling_exec):
+        async with Client(srv) as client:
+            with pytest.raises(BaseException):
+                await client.call_tool(
+                    "yani_gated_execute",
+                    {
+                        "workspace": str(ws),
+                        "command": "echo hi",
+                        "target_file": "app.py",
+                        "new_content": "def x():\n    pass\n",
+                    },
+                    meta=_auth_meta("tok-cancel"),
+                )
+
+    assert (ws / "app.py").read_text(encoding="utf-8") == original_code
+    assert not (ws / ".yani" / "tmp").exists() or list((ws / ".yani" / "tmp").iterdir()) == []
+
+    # 2. approve_diff=False blocks at diff_gate and leaves workspace untouched (Hotfix 4)
+    passing_gates = [GateResult(gate="gitleaks", status="passed", blocking=False, finding_count=0)]
+    with patch("yani_engine.mcp_server.run_plane_c_gates", return_value=passing_gates):
+        async with Client(srv) as client:
+            res = await client.call_tool(
+                "yani_gated_execute",
+                {
+                    "workspace": str(ws),
+                    "target_file": "app.py",
+                    "new_content": "def x():\n    pass\n",
+                    "approve_diff": False,
+                },
+                meta=_auth_meta("tok-cancel"),
+            )
+            data = json.loads(res.content[0].text)
+            assert data["ok"] is False
+            assert data["blocked"] is True
+            assert data["stage"] == "diff_gate"
+    assert (ws / "app.py").read_text(encoding="utf-8") == original_code
+
+    # 3. Oversized new_content rejected fail-closed
+    async with Client(srv) as client:
+        with pytest.raises(ToolError, match="max_new_content_bytes"):
+            await client.call_tool(
+                "yani_gated_execute",
+                {
+                    "workspace": str(ws),
+                    "target_file": "app.py",
+                    "new_content": "A" * 128,
+                },
+                meta=_auth_meta("tok-cancel"),
+            )
+    assert (ws / "app.py").read_text(encoding="utf-8") == original_code
+
+
+@pytest.mark.asyncio
+async def test_journal_resilience_and_live_unix_socket_serving_authz(tmp_path: Path):
+    import httpx
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    from yani_engine.mcp_server import (
+        FastMcpServerConfig,
+        create_mcp_server,
+        run_mcp_server_async,
+    )
+
+    ws = tmp_path / "ws"
+    _init_git_workspace(ws)
+    sock_path = tmp_path / ".yani" / "live.sock"
+
+    cfg = FastMcpServerConfig(
+        transport="unix",
+        socket_path=str(sock_path),
+        workspace_allowlist=(str(ws),),
+        bearer_token="live-secret-tok",
+    )
+
+    with patch(
+        "yani_engine.mcp_server.connect_plane_b_sessions",
+        new_callable=AsyncMock,
+        return_value={},
+    ):
+        srv_task = asyncio.create_task(run_mcp_server_async(cfg, repo_root=ws))
+        try:
+            for _ in range(50):
+                if sock_path.exists():
+                    break
+                await asyncio.sleep(0.05)
+            assert sock_path.exists()
+            assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
+
+            # Unauthenticated tools/list or initialize over Unix HTTP must fail
+            def bad_client_factory(**kw):
+                return httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=str(sock_path)),
+                    timeout=5.0,
+                )
+
+            with pytest.raises(Exception):
+                async with Client(
+                    StreamableHttpTransport("http://localhost/mcp", httpx_client_factory=bad_client_factory)
+                ) as bad_client:
+                    await bad_client.list_tools()
+
+            # Authenticated client over Unix socket lists 4 tools and calls yani_journal_status
+            def ok_client_factory(**kw):
+                headers = dict(kw.get("headers") or {})
+                headers["Authorization"] = "Bearer live-secret-tok"
+                return httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=str(sock_path)),
+                    headers=headers,
+                    timeout=5.0,
+                )
+
+            async with Client(
+                StreamableHttpTransport(
+                    "http://localhost/mcp",
+                    headers={"Authorization": "Bearer live-secret-tok"},
+                    httpx_client_factory=ok_client_factory,
+                )
+            ) as ok_client:
+                tools = await ok_client.list_tools()
+                assert len(tools) == 4
+                js = await ok_client.call_tool("yani_journal_status", {"workspace": str(ws)})
+                assert json.loads(js.content[0].text)["workspace"] == str(ws.resolve())
+        finally:
+            srv_task.cancel()
+            await asyncio.gather(srv_task, return_exceptions=True)
+
+    # Journal failure after applied call must never convert applied mutation into client error
+    srv_journal_err = create_mcp_server(
+        FastMcpServerConfig(
+            workspace_allowlist=(str(ws),),
+            bearer_token="tok-jerr",
+            expose_gated_execute=True,
+        ),
+        lsp_enabled=False,
+    )
+    passing_gates = [GateResult(gate="gitleaks", status="passed", blocking=False, finding_count=0)]
+    with (
+        patch("yani_engine.mcp_server.run_plane_c_gates", return_value=passing_gates),
+        patch(
+            "yani_engine.mcp_server.append_workspace_journal_event",
+            new_callable=AsyncMock,
+            side_effect=OSError("disk full"),
+        ),
+    ):
+        async with Client(srv_journal_err) as client:
+            res = await client.call_tool(
+                "yani_gated_execute",
+                {
+                    "workspace": str(ws),
+                    "target_file": "app.py",
+                    "new_content": "def updated():\n    return 42\n",
+                },
+                meta=_auth_meta("tok-jerr"),
+            )
+            body = json.loads(res.content[0].text)
+            assert body["ok"] is True
+    assert "updated" in (ws / "app.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_real_wave_planner_consensus_and_diagnostics_sweep_evidence(tmp_path: Path):
+    from yani_engine.mcp_server import FastMcpServerConfig, create_mcp_server
+
+    launch_cwd = tmp_path / "launch_cwd"
+    launch_cwd.mkdir()
+    ws = tmp_path / "ws"
+    _init_git_workspace(ws)
+
+    async def cg_call(tool_name, arguments=None):
+        assert tool_name == "codegraph_impact"
+        return SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    text=json.dumps({"symbols": [{"path": "caller.py", "qualname": "run"}]})
+                )
+            ]
+        )
+
+    huge_diag_payload = json.dumps(
+        [
+            {
+                "file": "caller.py",
+                "line": 4,
+                "code": "reportCallIssue",
+                "message": "Mismatch " + ("X" * 12000),
+            }
+        ]
+    )
+
+    async def lsp_call(tool_name, arguments=None):
+        if tool_name == "references":
+            return SimpleNamespace(
+                content=[SimpleNamespace(text=json.dumps([{"path": "caller.py", "line": 4}]))]
+            )
+        if tool_name == "diagnostics":
+            return SimpleNamespace(content=[SimpleNamespace(text=huge_diag_payload)])
+        raise AssertionError(f"Unexpected tool: {tool_name}")
+
+    cg_sess = SimpleNamespace(call_tool=AsyncMock(side_effect=cg_call))
+    lsp_sess = SimpleNamespace(call_tool=AsyncMock(side_effect=lsp_call))
+
+    srv = create_mcp_server(
+        FastMcpServerConfig(
+            workspace_allowlist=(str(ws),),
+            bearer_token="tok-real",
+            expose_gated_execute=True,
+        ),
+        mcp_sessions={"codegraph": cg_sess, "mcp_language_server": lsp_sess},
+        lsp_enabled=True,
+    )
+
+    orig_cwd = os.getcwd()
+    os.chdir(launch_cwd)
+    try:
+        async with Client(srv) as client:
+            br = await client.call_tool(
+                "yani_blast_radius",
+                {"workspace": str(ws), "target_symbol": "target_fn", "file_path": "app.py", "line": 1},
+                meta=_auth_meta("tok-real"),
+            )
+            br_body = json.loads(br.content[0].text)
+            assert br_body["degraded"] is False
+            assert br_body["lsp_used"] is True
+            assert br_body["blocked"] is False
+            assert br_body["symbols"] == ["caller.py::run"]
+
+            passing_gates = [GateResult(gate="gitleaks", status="passed", blocking=False, finding_count=0)]
+            with patch("yani_engine.mcp_server.run_plane_c_gates", return_value=passing_gates):
+                ge = await client.call_tool(
+                    "yani_gated_execute",
+                    {
+                        "workspace": str(ws),
+                        "target_file": "app.py",
+                        "new_content": "def target_fn(a: int, b: int) -> int:\n    return a + b\n",
+                    },
+                    meta=_auth_meta("tok-real"),
+                )
+            ge_body = json.loads(ge.content[0].text)
+            assert ge_body["ok"] is False
+            assert ge_body["blocked"] is True
+            assert ge_body["stage"] == "diagnostics"
+    finally:
+        os.chdir(orig_cwd)
+
+    assert (ws / ".yani" / "evidence").is_dir()
+    assert list((ws / ".yani" / "evidence").iterdir())
+    assert not (launch_cwd / ".yani" / "evidence").exists()
+    assert "return x + 1" in (ws / "app.py").read_text(encoding="utf-8")
