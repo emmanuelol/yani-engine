@@ -218,9 +218,11 @@ async def test_plain_text_lsp_fallback_and_fail_closed(tmp_path):
     )
     planner = WavePlanner(mcp_sessions={"mcp_language_server": lsp_sess})
     radius = await planner.compute_consensus_blast_radius(
-        "helper", "app/svc.py", line=1, repo_root=tmp_path
+        "helper", "app/svc.py", line=1, repo_root=tmp_path, codegraph_enabled=False
     )
     assert SymbolRef("app/svc.py", "helper") in radius.lsp_symbols
+    assert radius.ast_degraded is True
+    assert radius.degraded is True
 
     # Unparseable non-JSON text fails closed
     lsp_sess.call_tool.return_value = SimpleNamespace(
@@ -228,7 +230,7 @@ async def test_plain_text_lsp_fallback_and_fail_closed(tmp_path):
     )
     with pytest.raises(DependencyGraphError):
         await planner.compute_consensus_blast_radius(
-            "helper", "app/svc.py", line=1, repo_root=tmp_path
+            "helper", "app/svc.py", line=1, repo_root=tmp_path, codegraph_enabled=False
         )
 
 
@@ -416,6 +418,70 @@ async def test_planner_get_file_impact_pinned_repo_root_and_fail_closed_degradat
     assert res_open == ""
     assert planner_fo.impact_degraded is True
     assert "soft_fail.py" not in planner_fo._impact_cache
+
+
+@pytest.mark.asyncio
+async def test_consensus_codegraph_absent_fail_closed_and_degraded_flag(tmp_path, caplog):
+    import json
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from yani_engine.core.mcp_policy import FailMode, McpPolicyGuard, McpServerPolicy
+    from yani_engine.core.planner import SymbolRef, WavePlanner
+    from yani_engine.core.types import DependencyGraphError
+
+    (tmp_path / "app.py").write_text("def target_fn():\n    return 1\n", encoding="utf-8")
+    lsp_sess = AsyncMock()
+    lsp_sess.call_tool.return_value = SimpleNamespace(content=[SimpleNamespace(text="[]")])
+
+    # 1. Policy-enabled codegraph absent MUST fail closed (DependencyGraphError)
+    guard_enabled = McpPolicyGuard(
+        policies={
+            "codegraph": McpServerPolicy(server="codegraph", fail_mode=FailMode.FAIL_CLOSED, enabled=True),
+            "mcp_language_server": McpServerPolicy(
+                server="mcp_language_server", fail_mode=FailMode.FAIL_CLOSED, enabled=True
+            ),
+        },
+        lockfile_hashes={},
+    )
+    planner_fc = WavePlanner(mcp_sessions={"mcp_language_server": lsp_sess})
+    with pytest.raises(DependencyGraphError, match="CodeGraph"):
+        await planner_fc.compute_consensus_blast_radius(
+            "target_fn", "app.py", line=1, repo_root=tmp_path, policy_guard=guard_enabled
+        )
+
+    # 2. Policy-disabled codegraph absent MUST set ast_degraded=True + degraded=True and log warning
+    guard_disabled = McpPolicyGuard(
+        policies={
+            "codegraph": McpServerPolicy(server="codegraph", fail_mode=FailMode.FAIL_OPEN, enabled=False),
+            "mcp_language_server": McpServerPolicy(
+                server="mcp_language_server", fail_mode=FailMode.FAIL_CLOSED, enabled=True
+            ),
+        },
+        lockfile_hashes={},
+    )
+    with caplog.at_level(logging.WARNING):
+        res_deg = await planner_fc.compute_consensus_blast_radius(
+            "target_fn", "app.py", line=1, repo_root=tmp_path, policy_guard=guard_disabled
+        )
+    assert res_deg.ast_symbols == frozenset()
+    assert res_deg.ast_degraded is True
+    assert res_deg.degraded is True
+    assert any("codegraph" in r.message.lower() for r in caplog.records)
+
+    # 3. Both sessions present reports degraded=False
+    cg_sess = AsyncMock()
+    cg_sess.call_tool.return_value = SimpleNamespace(
+        content=[SimpleNamespace(text=json.dumps([{"path": "caller.py", "qualname": "call_it"}]))]
+    )
+    planner_full = WavePlanner(mcp_sessions={"codegraph": cg_sess, "mcp_language_server": lsp_sess})
+    res_full = await planner_full.compute_consensus_blast_radius(
+        "target_fn", "app.py", line=1, repo_root=tmp_path, policy_guard=guard_enabled
+    )
+    assert SymbolRef("caller.py", "call_it") in res_full.ast_symbols
+    assert res_full.ast_degraded is False
+    assert res_full.degraded is False
 
 
 
