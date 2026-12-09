@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import _gate_core
+import _gate_core  # noqa: E402
 
 
 def _norm_rel_path(path: str) -> str:

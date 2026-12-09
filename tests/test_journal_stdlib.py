@@ -12,8 +12,6 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "yani-skill" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -207,6 +205,7 @@ def test_referenced_blobs_protected_from_lru_eviction(tmp_path):
 
 def test_detect_session_status_cross_host_heartbeat():
     import datetime
+
     import journal  # type: ignore
 
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -294,6 +293,7 @@ def test_default_heartbeat_is_900():
 def test_detect_session_status_local_pid_reuse_staleness():
     import socket
     from datetime import datetime, timedelta, timezone
+
     import journal  # type: ignore
 
     host = socket.gethostname()
@@ -344,6 +344,7 @@ def test_evict_blobs_lru_warns_when_all_remaining_protected(tmp_path, capsys):
 def test_heartbeat_advances_staleness_clock(tmp_path):
     import socket
     from datetime import datetime, timedelta, timezone
+
     import journal  # type: ignore
 
     host = socket.gethostname()

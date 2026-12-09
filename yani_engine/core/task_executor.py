@@ -942,7 +942,7 @@ Mandatory rules:
                 branch = r_b.stdout.strip() or None
             r_s = subprocess.run(["git", "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5)
             if r_s.returncode == 0:
-                dirty_files = [l[3:].strip() for l in r_s.stdout.splitlines() if len(l) > 3]
+                dirty_files = [line[3:].strip() for line in r_s.stdout.splitlines() if len(line) > 3]
         except Exception:
             pass
         return {

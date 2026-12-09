@@ -1,43 +1,33 @@
 import asyncio
-import hashlib
 import os
 import signal
 import socket
-import subprocess
-import sys
-from dotenv import load_dotenv
-import argparse
-import subprocess
-import shlex
-import re
 from contextlib import AsyncExitStack
-import shutil
-import difflib
-
-
-from yani_engine.core.locks import _MEMORY_MUTEX, _REGISTRY_LOCK, get_registry_lock
-from yani_engine.core.sandbox import execute_bash, _ensure_warm_sandbox, _teardown_warm_sandbox, run_rtk
-from yani_engine.core.state import (
-    append_handoff_summary, append_session_log_row,
-    get_registry_lock, ASTMemoryMapper, 
-    update_task_registry_row, CheckpointManager, OrphanRecoveryScanner, 
-    TaskRegistryState, read_file, write_file_with_review,
-    read_code_block, record_knowledge, register_task_batch,
-    flush_task_registry
-)
-from yani_engine.core.planner import WavePlanner
-from yani_engine.core.llm_provider import AbstractLLMProvider
 
 from yani_engine.core.config import config
-from yani_engine.core.archiver import archive_stale_sessions
-
-
+from yani_engine.core.locks import get_registry_lock  # noqa: F401
+from yani_engine.core.sandbox import (
+    _teardown_warm_sandbox,
+    execute_bash,
+    run_rtk,
+)
+from yani_engine.core.state import (
+    TaskRegistryState,
+    append_handoff_summary,
+    flush_task_registry,
+    read_code_block,
+    read_file,
+    record_knowledge,
+    register_task_batch,
+    update_task_registry_row,
+    write_file_with_review,
+)
 from yani_engine.core.types import (
     BudgetExhaustedException,
-    DependencyGraphError,
-    UpdateTaskStatusPayload,
-    TaskBatchItem,
-    TaskBatchPayload,
+    DependencyGraphError,  # noqa: F401
+    TaskBatchItem,  # noqa: F401
+    TaskBatchPayload,  # noqa: F401
+    UpdateTaskStatusPayload,  # noqa: F401
 )
 
 
@@ -78,11 +68,15 @@ class BudgetManager:
         for line in config_text.splitlines():
             line = line.strip()
             if line.startswith("- budget_limit:"):
-                try: self.budget_limit = int(line.split(":")[1].strip())
-                except ValueError: pass
+                try:
+                    self.budget_limit = int(line.split(":")[1].strip())
+                except ValueError:
+                    pass
             elif line.startswith("- budget_threshold_pct:"):
-                try: self.threshold_pct = int(line.split(":")[1].strip())
-                except ValueError: pass
+                try:
+                    self.threshold_pct = int(line.split(":")[1].strip())
+                except ValueError:
+                    pass
                 
         self.shutdown_threshold = int(self.budget_limit * (self.threshold_pct / 100.0))
                     
@@ -305,7 +299,11 @@ class LLMOrchestrator:
             self.model = config.model_fast
         print(f"yani-engine running command: {command}")
 
-        from yani_engine.core.telemetry import init_telemetry, shutdown_telemetry, trace_span
+        from yani_engine.core.telemetry import (
+            init_telemetry,
+            shutdown_telemetry,
+            trace_span,
+        )
 
         init_telemetry(
             service_name="yani-engine",
@@ -408,8 +406,8 @@ class LLMOrchestrator:
             if self._signal_tasks:
                 await asyncio.gather(*list(self._signal_tasks), return_exceptions=True)
 
-            from yani_engine.core.sandbox import _teardown_warm_sandbox
             from yani_engine.core.archiver import archive_stale_sessions
+            from yani_engine.core.sandbox import _teardown_warm_sandbox
             from yani_engine.core.telemetry import bind_journal_session
 
             if getattr(self, "journal", None) is not None:

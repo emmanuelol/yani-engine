@@ -1,14 +1,17 @@
 import os
-import glob
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
-import shutil
-import asyncio
-from unittest.mock import patch, MagicMock, AsyncMock
+
+from yani_engine.core.orchestrator import LLMOrchestrator as YaniEngineCLI
 
 # Import the modules we need to test
-from yani_engine.core.sandbox import _ensure_warm_sandbox, _teardown_warm_sandbox, execute_bash
-from yani_engine.core.orchestrator import LLMOrchestrator as YaniEngineCLI
+from yani_engine.core.sandbox import (
+    _ensure_warm_sandbox,
+)
 from yani_engine.core.state import OrphanRecoveryScanner
+
+
 @pytest.fixture
 def setup_test_env(tmp_path):
     """Sets up a clean testing directory with a fake memory.md."""

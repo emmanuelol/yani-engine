@@ -1,6 +1,4 @@
-import asyncio
 import os
-import shutil
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,9 +6,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from yani_engine.commands.docs_handler import handle_update_docs
-from yani_engine.commands.handlers import handle_rollback, handle_status
+from yani_engine.commands.handlers import handle_rollback
 from yani_engine.commands.resume_handler import handle_resume
-from yani_engine.core.state import TaskRegistryState, ASTMemoryMapper, _invalidate_task_cache
+from yani_engine.core.state import TaskRegistryState, _invalidate_task_cache
 
 
 @pytest.fixture(autouse=True)

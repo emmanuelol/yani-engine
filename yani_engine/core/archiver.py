@@ -17,17 +17,25 @@ Lock topology is preserved verbatim from the original method to prevent
 introducing new deadlock surfaces.
 """
 
+import asyncio
 import os
 import re
-import asyncio
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from yani_engine.core._journal_core import evict_blobs_lru, journal_lock, referenced_blobs
+from yani_engine.core._journal_core import (
+    evict_blobs_lru,
+    journal_lock,
+    referenced_blobs,
+)
 from yani_engine.core.config import config
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
-from yani_engine.core.state import ASTMemoryMapper, split_markdown_cells, format_markdown_row
+from yani_engine.core.state import (
+    ASTMemoryMapper,
+    format_markdown_row,
+    split_markdown_cells,
+)
 
 
 async def archive_stale_journal_sessions(
@@ -329,7 +337,7 @@ async def archive_stale_sessions() -> None:
                 break
 
     # --- Phase 8: Atomic write of pruned memory.md ---
-    final_lines = [l for l in new_lines if l != ""]
+    final_lines = [line for line in new_lines if line != ""]
     tmp_mem = ".yani/tmp/memory.md.tmp"
     async with _MEMORY_MUTEX:
         async with get_registry_lock():

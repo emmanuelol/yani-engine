@@ -1,6 +1,7 @@
-import pytest
 import os
-import re
+
+import pytest
+
 
 def test_token_bleed():
     """Verify that agent loops are strictly clamped to avoid token bleeds.
@@ -111,6 +112,7 @@ def test_default_profile_schema_tokens_under_policy_cap():
 def test_lite_script_stdout_capped_and_tool_sort_deterministic():
     import tomllib
     from pathlib import Path
+
     from yani_engine.core._gate_core import GateResult, format_bounded_digest
     from yani_engine.core.prompt_builder import sort_tools_deterministically
 

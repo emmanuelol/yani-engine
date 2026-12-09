@@ -12,7 +12,6 @@ import functools
 import json
 import os
 import sys
-import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -24,11 +23,14 @@ import structlog
 # OpenTelemetry API
 from opentelemetry import metrics, trace
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter, SimpleSpanProcessor
-from opentelemetry.trace import Span, Status, StatusCode
+from opentelemetry.sdk.trace.export import (
+    BatchSpanProcessor,
+    ConsoleSpanExporter,
+    SimpleSpanProcessor,
+)
+from opentelemetry.trace import Status, StatusCode
 
 _TRACER_PROVIDER: Optional[TracerProvider] = None
 _METER_PROVIDER: Optional[MeterProvider] = None
@@ -143,7 +145,9 @@ def init_telemetry(
         provider.add_span_processor(SimpleSpanProcessor(in_memory_exporter))
     elif otlp_endpoint:
         try:
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                OTLPSpanExporter,
+            )
 
             exporter = OTLPSpanExporter(endpoint=otlp_endpoint, timeout=5)
             provider.add_span_processor(BatchSpanProcessor(exporter))

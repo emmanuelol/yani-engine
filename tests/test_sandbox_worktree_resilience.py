@@ -1,10 +1,10 @@
 import os
-import shutil
-import subprocess
+from unittest.mock import MagicMock, patch
+
 import pytest
-from unittest.mock import patch, MagicMock
-from yani_engine.core.sandbox import _ensure_warm_sandbox, _cleanup_all_sandboxes
-from yani_engine.core.state import register_task_batch, update_task_registry_row
+
+from yani_engine.core.sandbox import _ensure_warm_sandbox
+from yani_engine.core.state import register_task_batch
 
 
 @pytest.mark.asyncio

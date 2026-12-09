@@ -244,14 +244,17 @@ def load_graph_data(graph_path=None):
 def resolve_import_to_filepath(import_name, root_path=REPO_ROOT):
     parts = import_name.split('.')
     file_path = root_path.joinpath(*parts).with_suffix('.py')
-    if file_path.exists(): return str(file_path)
+    if file_path.exists():
+        return str(file_path)
     init_path = root_path.joinpath(*parts) / '__init__.py'
-    if init_path.exists(): return str(init_path)
+    if init_path.exists():
+        return str(init_path)
     return None
 
 def get_markdown_language(filepath):
     ext, name = Path(filepath).suffix.lower(), Path(filepath).name.lower()
-    if 'dockerfile' in name: return 'dockerfile'
+    if 'dockerfile' in name:
+        return 'dockerfile'
     return {'.py': 'python', '.json': 'json', '.yml': 'yaml', '.yaml': 'yaml', '.md': 'markdown', '.sh': 'bash', '.js': 'javascript'}.get(ext, '')
 
 def build_targeted_context(target_file, full_graph_data, is_audit_mode=False, output_file="targeted_context.md"):
@@ -273,12 +276,15 @@ def build_targeted_context(target_file, full_graph_data, is_audit_mode=False, ou
             resolved_path = resolve_import_to_filepath(imp)
             if resolved_path:
                 rel_resolved = str(Path(resolved_path).relative_to(REPO_ROOT))
-                if rel_resolved in graph: callees.add(rel_resolved)
+                if rel_resolved in graph:
+                    callees.add(rel_resolved)
 
         target_module_name = target_file.replace('/', '.').replace('.py', '')
         for filepath, data in graph.items():
-            if filepath == target_file or data.get("type") != "python": continue
-            if any(target_module_name in imp for imp in data.get("imports", [])): callers.add(filepath)
+            if filepath == target_file or data.get("type") != "python":
+                continue
+            if any(target_module_name in imp for imp in data.get("imports", [])):
+                callers.add(filepath)
 
     print(f"Ensamblando contexto para: {target_file} (Tipo: {node_type})")
     print(f"Rama de Git: {branch_name}")
@@ -321,16 +327,20 @@ def build_targeted_context(target_file, full_graph_data, is_audit_mode=False, ou
             out.write("(C) Execution Action Plan (Task, Target File, Location, Action, DoD, Validation Method).\n")
             out.write("###########################\n\n")
 
-        out.write(f"# Arquitectura Objetivo\n\n")
+        out.write("# Arquitectura Objetivo\n\n")
         
         if node_type == "python":
             out.write("## Módulos que dependen de este archivo (Callers):\n")
-            for caller in callers: out.write(f"- `{caller}`\n")
-            if not callers: out.write("- Ninguno.\n")
+            for caller in callers:
+                out.write(f"- `{caller}`\n")
+            if not callers:
+                out.write("- Ninguno.\n")
                 
             out.write("\n## Dependencias internas (Callees):\n")
-            for callee in callees: out.write(f"- `{callee}`\n")
-            if not callees: out.write("- Ninguna.\n")
+            for callee in callees:
+                out.write(f"- `{callee}`\n")
+            if not callees:
+                out.write("- Ninguna.\n")
         else:
             out.write("> *Nota: El análisis automático de dependencias (Callers/Callees) aplica principalmente a archivos Python.*\n")
 

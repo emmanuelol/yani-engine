@@ -16,7 +16,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from yani_engine.core.mcp_policy import compute_tool_schema_hash, extract_tool_input_schema
+from yani_engine.core.mcp_policy import (  # noqa: E402
+    compute_tool_schema_hash,
+    extract_tool_input_schema,
+)
 
 HOST_CONFIGS: dict[str, Path] = {
     "root": REPO_ROOT / ".mcp.json",

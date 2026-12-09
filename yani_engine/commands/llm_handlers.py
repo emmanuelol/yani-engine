@@ -126,8 +126,9 @@ async def handle_start(orchestrator: "LLMOrchestrator", args: list) -> None:
 
     Expects orchestrator.model to be set by run() preamble (heavy tier).
     """
-    from rich.console import Console
     from datetime import datetime
+
+    from rich.console import Console
 
     if os.path.exists("memory.md"):
         print("Error: memory.md already exists. Run /yani-engine:resume to continue.")

@@ -1,18 +1,19 @@
 import asyncio
+
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
 from yani_engine.core.telemetry import (
+    get_logger,
     init_telemetry,
-    shutdown_telemetry,
-    trace_span,
-    trace_async_step,
-    record_token_metric,
+    record_circuit_breaker_event,
     record_llm_latency,
     record_mcp_duration,
-    record_circuit_breaker_event,
-    get_logger,
+    record_token_metric,
+    shutdown_telemetry,
+    trace_async_step,
+    trace_span,
 )
 
 
@@ -112,9 +113,13 @@ def test_metrics_and_events_when_enabled():
 
 @pytest.mark.asyncio
 async def test_mcp_manager_telemetry_integration(tmp_path):
-    from unittest.mock import AsyncMock, MagicMock
-    from yani_engine.core.mcp_manager import PersistentCircuitBreaker, create_mcp_wrapper
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from yani_engine.core.mcp_manager import (
+        PersistentCircuitBreaker,
+        create_mcp_wrapper,
+    )
 
     exporter = InMemorySpanExporter()
     init_telemetry(service_name="test-mcp", enable_telemetry=True, in_memory_exporter=exporter)
@@ -157,8 +162,9 @@ async def test_mcp_manager_telemetry_integration(tmp_path):
 
 @pytest.mark.asyncio
 async def test_agent_runner_telemetry_integration():
-    from unittest.mock import AsyncMock, MagicMock
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
     from yani_engine.core.agent_loop import AgentRunner
 
     exporter = InMemorySpanExporter()
@@ -246,6 +252,7 @@ def test_plane_t_token_and_cache_hit_ratio_metrics_zero_division_safe():
 def test_agent_runner_records_plane_t_cache_metrics():
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
     from yani_engine.core.agent_loop import AgentRunner
     from yani_engine.core.orchestrator import BudgetManager
     from yani_engine.core.telemetry import get_wave_token_metrics
@@ -278,6 +285,7 @@ def test_agent_runner_records_plane_t_cache_metrics():
 async def test_agent_runner_run_with_tools_passes_wave_id_and_schema_tokens():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+
     from yani_engine.core.agent_loop import AgentRunner
     from yani_engine.core.telemetry import get_wave_token_metrics
 
@@ -318,6 +326,7 @@ async def test_agent_runner_run_with_tools_passes_wave_id_and_schema_tokens():
 
 def test_wave_token_metrics_persist_and_guard_zero_token_histogram(tmp_path):
     from unittest.mock import MagicMock
+
     from yani_engine.core.telemetry import (
         bind_journal_session,
         get_wave_token_metrics,

@@ -1,4 +1,3 @@
-from abc import ABC, abstractmethod
 import inspect
 import json
 import logging
@@ -6,13 +5,14 @@ import os
 import tomllib
 import types
 import typing
+import uuid
+from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List
-import uuid
 
+import httpx
 from google import genai
 from google.genai.types import Part
-import httpx
 
 logger = logging.getLogger(__name__)
 DYNAMIC_MEMORY_MARKER = "\n\n# DURABLE SEMANTIC MEMORY (Knowledge Vault)\n"

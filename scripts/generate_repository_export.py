@@ -1,7 +1,7 @@
 import argparse
 import math
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
 # Configuration
 MAX_FILES = 10
@@ -178,11 +178,11 @@ def generate_repository_export(
         current_out_file = open(filename, 'w', encoding='utf-8')
         
         # Inject LLM-specific System Instructions
-        current_out_file.write(f"--- REPOSITORY CONTEXT ---\n")
+        current_out_file.write("--- REPOSITORY CONTEXT ---\n")
         current_out_file.write(f"Repository Name: {repo_name}\n")
         current_out_file.write(f"Export Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
         current_out_file.write(f"Part: {file_index} of {expected_parts}\n")
-        current_out_file.write(f"--------------------------\n\n")
+        current_out_file.write("--------------------------\n\n")
         
         current_out_file.write("### SYSTEM INSTRUCTIONS FOR LLM ###\n")
         current_out_file.write(f"This document contains part {file_index} of {expected_parts} of the codebase for '{repo_name}'.\n")

@@ -1,7 +1,6 @@
-import os
 import ast
-import json
 import fnmatch
+import json
 import subprocess
 from pathlib import Path
 
@@ -77,10 +76,14 @@ def analyze_dockerfile(filepath):
     with open(filepath, 'r', encoding='utf-8', errors='replace') as file:
         for line in file:
             line = line.strip()
-            if line.startswith("FROM "): docker_data["base_images"].append(line.replace("FROM ", "").strip())
-            elif line.startswith("EXPOSE "): docker_data["exposed_ports"].append(line.replace("EXPOSE ", "").strip())
-            elif line.startswith("ENTRYPOINT "): docker_data["entrypoint"] = line.replace("ENTRYPOINT ", "").strip()
-            elif line.startswith("CMD "): docker_data["cmd"] = line.replace("CMD ", "").strip()
+            if line.startswith("FROM "):
+                docker_data["base_images"].append(line.replace("FROM ", "").strip())
+            elif line.startswith("EXPOSE "):
+                docker_data["exposed_ports"].append(line.replace("EXPOSE ", "").strip())
+            elif line.startswith("ENTRYPOINT "):
+                docker_data["entrypoint"] = line.replace("ENTRYPOINT ", "").strip()
+            elif line.startswith("CMD "):
+                docker_data["cmd"] = line.replace("CMD ", "").strip()
     return docker_data
 
 def analyze_config_file(filepath):
@@ -90,10 +93,12 @@ def analyze_config_file(filepath):
         with open(filepath, 'r', encoding='utf-8', errors='replace') as file:
             if ext == '.json':
                 data = json.load(file)
-                if isinstance(data, dict): config_data["top_level_keys"] = list(data.keys())
+                if isinstance(data, dict):
+                    config_data["top_level_keys"] = list(data.keys())
             elif ext in ['.yml', '.yaml'] and HAS_YAML:
                 data = yaml.safe_load(file)
-                if isinstance(data, dict): config_data["top_level_keys"] = list(data.keys())
+                if isinstance(data, dict):
+                    config_data["top_level_keys"] = list(data.keys())
             else:
                 config_data["info"] = "YAML parser not installed or unsupported format"
     except Exception as e:
@@ -131,7 +136,8 @@ def load_gitignore_patterns(root: Path) -> list:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith('#'):
-                    if line.endswith('/'): line = line[:-1]
+                    if line.endswith('/'):
+                        line = line[:-1]
                     patterns.append(line)
     return patterns
 
@@ -140,13 +146,18 @@ def is_ignored(path: Path, gitignore_patterns: list) -> bool:
     rel_path = str(rel_path_obj)
     parts = rel_path_obj.parts
     
-    if any(part.startswith('.') and part != '.' for part in parts[:-1]): return True
-    if any(part in EXCLUDE_DIRS for part in parts): return True
-    if not INCLUDE_TESTS and parts and parts[0] == 'tests': return True
+    if any(part.startswith('.') and part != '.' for part in parts[:-1]):
+        return True
+    if any(part in EXCLUDE_DIRS for part in parts):
+        return True
+    if not INCLUDE_TESTS and parts and parts[0] == 'tests':
+        return True
 
     for pattern in gitignore_patterns:
-        if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(path.name, pattern): return True
-        if any(fnmatch.fnmatch(part, pattern) for part in parts): return True
+        if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(path.name, pattern):
+            return True
+        if any(fnmatch.fnmatch(part, pattern) for part in parts):
+            return True
     return False
 
 def build_repository_graph(root_dir=REPO_ROOT):
@@ -163,11 +174,16 @@ def build_repository_graph(root_dir=REPO_ROOT):
             continue
             
         filename, ext = filepath.name, filepath.suffix.lower()
-        if ext == '.py': file_data = analyze_python_file(filepath)
-        elif filename == 'Dockerfile' or ext == '.dockerfile': file_data = analyze_dockerfile(filepath)
-        elif ext in ['.json', '.yml', '.yaml']: file_data = analyze_config_file(filepath)
-        elif ext in ['.md', '.txt', '.sh']: file_data = analyze_generic_file(filepath)
-        else: continue
+        if ext == '.py':
+            file_data = analyze_python_file(filepath)
+        elif filename == 'Dockerfile' or ext == '.dockerfile':
+            file_data = analyze_dockerfile(filepath)
+        elif ext in ['.json', '.yml', '.yaml']:
+            file_data = analyze_config_file(filepath)
+        elif ext in ['.md', '.txt', '.sh']:
+            file_data = analyze_generic_file(filepath)
+        else:
+            continue
         
         if file_data:
             rel_path = str(filepath.relative_to(root_path))

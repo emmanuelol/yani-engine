@@ -1,11 +1,11 @@
-from yani_engine.core.locks import _MEMORY_MUTEX, _REGISTRY_LOCK, get_registry_lock
-import os
-import sys
 import asyncio
-import subprocess
-import shutil
+import atexit
+import glob
+import os
 import shlex
+import shutil
 import signal
+import subprocess
 
 
 def _is_sandbox_warm_sync(worker_id: str) -> bool:
@@ -28,7 +28,8 @@ async def _is_sandbox_warm(worker_id: str) -> bool:
 
 async def _ensure_warm_sandbox(task_id: str = None, worker_id: str = None, sandbox_mode: str = "yani-base") -> bool:
     active_id = worker_id or task_id
-    if not active_id: return False
+    if not active_id:
+        return False
     
     def _do_warm():
         try:
@@ -125,7 +126,8 @@ async def _ensure_warm_sandbox(task_id: str = None, worker_id: str = None, sandb
 
 async def _teardown_warm_sandbox(task_id: str = None, worker_id: str = None):
     active_id = worker_id or task_id
-    if not active_id: return
+    if not active_id:
+        return
     def _do_teardown():
         try:
             import hashlib
@@ -142,8 +144,6 @@ async def _teardown_warm_sandbox(task_id: str = None, worker_id: str = None):
             pass
     await asyncio.to_thread(_do_teardown)
 
-import atexit
-import glob
 
 def _cleanup_all_sandboxes():
     try:
@@ -267,8 +267,10 @@ async def _safe_async_execute(
         return f"CRITICAL: Command timed out after {timeout} seconds and was forcefully killed (SIGKILL)."
         
     finally:
-        if not stdout_task.done(): stdout_task.cancel()
-        if not stderr_task.done(): stderr_task.cancel()
+        if not stdout_task.done():
+            stdout_task.cancel()
+        if not stderr_task.done():
+            stderr_task.cancel()
 
 async def execute_bash(command: str, sandbox_mode: str = "yani-base", task_id: str = None, worker_id: str = None) -> str:
     work_dir = os.getcwd() if sandbox_mode == "native" else "/workspace"

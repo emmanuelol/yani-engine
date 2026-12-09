@@ -1,10 +1,12 @@
-import pytest
 import json
 import os
-from unittest.mock import patch, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
 from yani_engine.core.orchestrator import LLMOrchestrator
-from yani_engine.core.config import config
 from yani_engine.core.state import register_task_batch
+
 
 @pytest.mark.asyncio
 async def test_iterate_tool_whitelist():

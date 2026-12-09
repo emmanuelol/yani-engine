@@ -1,6 +1,6 @@
-import pytest
-import os
 import ast
+import os
+
 
 def test_exception_swallowing():
     """Verify that the worker loop safely calls queue.task_done() even during crashes.

@@ -45,24 +45,39 @@ async def main_async():
     args, unknown = parser.parse_known_args()
 
     # Hydrate the global config singleton with CLI overrides
-    if args.provider: config.provider = args.provider
+    if args.provider:
+        config.provider = args.provider
     if args.model:
         config.model = args.model
         config.model_overridden = True
-    if args.verbose: config.verbose = args.verbose
-    if args.trace: config.enable_telemetry = True
-    if args.otlp_endpoint: config.otlp_endpoint = args.otlp_endpoint
-    if args.budget_limit: config.budget_limit = args.budget_limit
-    if args.budget_threshold: config.budget_threshold_pct = args.budget_threshold
-    if args.start_at: config.start_at_index = args.start_at
-    if args.force: config.force_resume = True
-    if args.transport: config.mcp_transport = args.transport
-    if args.host: config.mcp_host = args.host
-    if args.port: config.mcp_port = args.port
-    if args.socket_path: config.mcp_socket_path = args.socket_path
-    if args.allow_workspaces: config.mcp_workspace_allowlist = args.allow_workspaces
-    if args.expose_gated_execute is not None: config.mcp_expose_gated_execute = args.expose_gated_execute
-    if args.audit_in_sandbox is not None: config.mcp_audit_in_sandbox = args.audit_in_sandbox
+    if args.verbose:
+        config.verbose = args.verbose
+    if args.trace:
+        config.enable_telemetry = True
+    if args.otlp_endpoint:
+        config.otlp_endpoint = args.otlp_endpoint
+    if args.budget_limit:
+        config.budget_limit = args.budget_limit
+    if args.budget_threshold:
+        config.budget_threshold_pct = args.budget_threshold
+    if args.start_at:
+        config.start_at_index = args.start_at
+    if args.force:
+        config.force_resume = True
+    if args.transport:
+        config.mcp_transport = args.transport
+    if args.host:
+        config.mcp_host = args.host
+    if args.port:
+        config.mcp_port = args.port
+    if args.socket_path:
+        config.mcp_socket_path = args.socket_path
+    if args.allow_workspaces:
+        config.mcp_workspace_allowlist = args.allow_workspaces
+    if args.expose_gated_execute is not None:
+        config.mcp_expose_gated_execute = args.expose_gated_execute
+    if args.audit_in_sandbox is not None:
+        config.mcp_audit_in_sandbox = args.audit_in_sandbox
 
     if args.command == "serve-mcp":
         from yani_engine.mcp_server import run_mcp_server_async

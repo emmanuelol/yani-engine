@@ -1,9 +1,10 @@
-import pytest
 import os
-import subprocess
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
+
+import pytest
+
 from yani_engine.core.sandbox import execute_bash
-from yani_engine.core.orchestrator import LLMOrchestrator
+
 
 @pytest.mark.asyncio
 async def test_execute_bash_native_sandbox_isolation():

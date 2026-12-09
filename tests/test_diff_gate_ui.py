@@ -1,7 +1,7 @@
 import os
-import shutil
-import pytest
 from unittest.mock import patch
+
+import pytest
 
 from yani_engine.core.review_ui import batch_diff_review
 from yani_engine.core.state import TaskRegistryState

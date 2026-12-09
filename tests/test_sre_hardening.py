@@ -1,9 +1,12 @@
-import asyncio
 import sys
+
 import pytest
 from pydantic import BaseModel, Field, ValidationError
 
-from yani_engine.core.state import execute_impact_analysis_safe, _format_validation_error
+from yani_engine.core.state import (
+    _format_validation_error,
+    execute_impact_analysis_safe,
+)
 
 
 @pytest.mark.asyncio
@@ -48,9 +51,9 @@ def test_smart_truncation_preserves_head_and_tail():
 
 def test_centralized_types_reexports():
     """Verify that domain exceptions and models re-export cleanly from both types and legacy modules."""
-    import yani_engine.core.types as core_types
     import yani_engine.core.orchestrator as orch
     import yani_engine.core.state as state
+    import yani_engine.core.types as core_types
 
     assert core_types.BudgetExhaustedException is orch.BudgetExhaustedException
     assert core_types.DependencyGraphError is orch.DependencyGraphError
@@ -62,6 +65,7 @@ def test_centralized_types_reexports():
 def test_dynamic_timeout_calculation():
     """Verify dynamic timeout bounds and scaling behavior."""
     from unittest.mock import patch
+
     from yani_engine.core.state import get_dynamic_timeout
 
     with patch("yani_engine.core.state._get_tracked_file_count", return_value=0):
@@ -79,6 +83,7 @@ async def test_json_state_mirror_sync(tmp_path):
     """Verify atomic state mirroring to .yani/state.json."""
     import json
     import os
+
     from yani_engine.core.state import _sync_json_mirror
 
     original_cwd = os.getcwd()
@@ -113,7 +118,12 @@ async def test_end_to_end_flush_generates_json_mirror(tmp_path):
     """Verify that update_task_registry_row + flush_task_registry generates .yani/state.json."""
     import json
     import os
-    from yani_engine.core.state import update_task_registry_row, flush_task_registry, _invalidate_task_cache
+
+    from yani_engine.core.state import (
+        _invalidate_task_cache,
+        flush_task_registry,
+        update_task_registry_row,
+    )
 
     original_cwd = os.getcwd()
     os.chdir(tmp_path)
@@ -153,9 +163,14 @@ async def test_end_to_end_flush_generates_json_mirror(tmp_path):
 @pytest.mark.asyncio
 async def test_flush_task_registry_graceful_degradation_on_json_error(tmp_path):
     """Verify that flush_task_registry does not crash if secondary JSON mirror fails."""
-    from unittest.mock import patch
     import os
-    from yani_engine.core.state import update_task_registry_row, flush_task_registry, _invalidate_task_cache
+    from unittest.mock import patch
+
+    from yani_engine.core.state import (
+        _invalidate_task_cache,
+        flush_task_registry,
+        update_task_registry_row,
+    )
 
     original_cwd = os.getcwd()
     os.chdir(tmp_path)
@@ -189,6 +204,7 @@ async def test_flush_task_registry_graceful_degradation_on_json_error(tmp_path):
 def test_get_dynamic_timeout_observability(caplog):
     """Verify that get_dynamic_timeout emits debug telemetry log."""
     import logging
+
     from yani_engine.core.state import get_dynamic_timeout
 
     with caplog.at_level(logging.DEBUG):
@@ -201,7 +217,13 @@ def test_get_dynamic_timeout_observability(caplog):
 async def test_table_insertion_ignores_stray_pipes(tmp_path):
     """Verify table row insertion ignores non-table lines with pipes."""
     import os
-    from yani_engine.core.state import ASTMemoryMapper, format_markdown_row, register_task_batch, _invalidate_task_cache
+
+    from yani_engine.core.state import (
+        ASTMemoryMapper,
+        _invalidate_task_cache,
+        format_markdown_row,
+        register_task_batch,
+    )
 
     original_cwd = os.getcwd()
     os.chdir(tmp_path)
@@ -239,8 +261,8 @@ async def test_table_insertion_ignores_stray_pipes(tmp_path):
             mem1 = f.read()
 
         lines = mem1.splitlines()
-        row_t1 = next(i for i, l in enumerate(lines) if "T-001 | main.py" in l)
-        row_t2 = next(i for i, l in enumerate(lines) if "T-002 | app.py" in l)
+        row_t1 = next(i for i, line in enumerate(lines) if "T-001 | main.py" in line)
+        row_t2 = next(i for i, line in enumerate(lines) if "T-002 | app.py" in line)
         assert row_t2 == row_t1 + 1
 
         # 2. Test register_task_batch inserts after T-001, not after invalid row
@@ -252,8 +274,8 @@ async def test_table_insertion_ignores_stray_pipes(tmp_path):
             mem2 = f.read()
 
         lines2 = mem2.splitlines()
-        reg_t1 = next(i for i, l in enumerate(lines2) if "T-001 | Task One" in l)
-        reg_t2 = next(i for i, l in enumerate(lines2) if "T-002 | [Core] Task Two" in l)
+        reg_t1 = next(i for i, line in enumerate(lines2) if "T-001 | Task One" in line)
+        reg_t2 = next(i for i, line in enumerate(lines2) if "T-002 | [Core] Task Two" in line)
         assert reg_t2 == reg_t1 + 1
     finally:
         _invalidate_task_cache()

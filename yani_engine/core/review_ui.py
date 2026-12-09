@@ -11,29 +11,29 @@ deferred to Phase 2 (async I/O hardening) to prevent untraceable
 regressions during structural extraction.
 """
 
-import os
-import sys
-import logging
-import subprocess
-import shutil
-import difflib
 import asyncio
-import re
 import datetime
+import difflib
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
 
 from yani_engine.core.config import config
-
-logger = logging.getLogger(__name__)
 from yani_engine.core.locks import _MEMORY_MUTEX, get_registry_lock
 from yani_engine.core.state import (
-    TaskRegistryState,
     ASTMemoryMapper,
     CheckpointManager,
     OrphanRecoveryScanner,
-    update_task_registry_row,
+    TaskRegistryState,
     flush_task_registry,
     split_markdown_cells,
+    update_task_registry_row,
 )
+
+logger = logging.getLogger(__name__)
 
 
 async def batch_diff_review(
@@ -102,8 +102,8 @@ async def batch_diff_review(
     # ------------------------------------------------------------------ #
     # Phase B: Terminal unified-diff (always shown as fallback)           #
     # ------------------------------------------------------------------ #
-    from rich.syntax import Syntax
     from rich.console import Console
+    from rich.syntax import Syntax
 
     console_diff = Console()
     for tmp_path in wave_tmp_files:

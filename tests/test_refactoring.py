@@ -1,10 +1,16 @@
 import asyncio
-import os
+
 import pytest
-from yani_engine.core.state import TaskRegistryState, update_task_registry_row
-from yani_engine.core.orchestrator import LLMOrchestrator, BudgetExhaustedException
-from yani_engine.core.llm_provider import AbstractLLMProvider
 from google.genai.types import Part
+
+from yani_engine.core.llm_provider import AbstractLLMProvider
+from yani_engine.core.orchestrator import LLMOrchestrator
+from yani_engine.core.state import (
+    TaskRegistryState,
+    flush_task_registry,
+    update_task_registry_row,
+)
+
 
 class MockLLMProvider(AbstractLLMProvider):
     def __init__(self):
@@ -36,7 +42,6 @@ class MockLLMProvider(AbstractLLMProvider):
     async def prune_history(self, session: any, max_turns: int) -> tuple[any, bool]:
         return session, False
 
-from yani_engine.core.state import TaskRegistryState, update_task_registry_row, flush_task_registry
 
 @pytest.mark.asyncio
 async def test_update_task_registry_concurrency(tmp_path, monkeypatch):
@@ -126,6 +131,7 @@ def test_wave_model_supports_mechanical_rewrite_type():
 @pytest.mark.asyncio
 async def test_mechanical_rewrite_wave_transforms_ast_with_zero_llm_calls(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock, MagicMock, patch
+
     from yani_engine.core.executor import WaveExecutor
 
     monkeypatch.chdir(tmp_path)
@@ -160,6 +166,7 @@ async def test_mechanical_rewrite_wave_transforms_ast_with_zero_llm_calls(tmp_pa
 @pytest.mark.asyncio
 async def test_mechanical_rewrite_ellipsis_diagnostics_rollback_and_path_containment(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock, MagicMock, patch
+
     from yani_engine.core.executor import WaveExecutor
 
     monkeypatch.chdir(tmp_path)
