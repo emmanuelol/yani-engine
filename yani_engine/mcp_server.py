@@ -6,12 +6,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-import os
+import logging
 import shutil
 import subprocess
 import sys
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,8 @@ from yani_engine.core._gate_core import (
     load_gate_policy,
     run_plane_c_gates,
 )
-from yani_engine.core.locks import MultiLoopAsyncLock
 from yani_engine.core.mcp_authz import (
+    ENGINE_ROOT,
     AuthzMiddleware,
     FastMcpServerConfig,
     SlidingWindowQuotaTracker,
@@ -38,7 +39,14 @@ from yani_engine.core.mcp_authz import (
     resolve_allowed_workspace,
     validate_transport_bind,
 )
+from yani_engine.core.mcp_manager import connect_plane_b_sessions
+from yani_engine.core.mcp_policy import McpPolicyGuard
 from yani_engine.core.planner import SymbolRef, WavePlanner, resolve_enclosing_symbol
+from yani_engine.core.review_ui import (
+    _atomic_write_bytes_sync,
+    encode_rollback_key,
+    run_headless_diff_gate,
+)
 from yani_engine.core.sandbox import execute_bash
 from yani_engine.core.task_executor import (
     _compute_import_dependents,
@@ -63,7 +71,7 @@ __all__ = [
 REQUIRED_AUDIT_CLIS = ("gitleaks", "semgrep", "trivy")
 MAX_BLAST_RADIUS_CHARS = 800
 MAX_FACADE_CHARS = 1200
-_CWD_EXEC_LOCK = MultiLoopAsyncLock()
+logger = logging.getLogger(__name__)
 
 
 class MissingToolchainError(RuntimeError):
@@ -205,11 +213,18 @@ def _validate_plan_file(plan_file: Path) -> dict[str, Any]:
     return {"valid": len(errors) == 0, "task_count": len(tasks), "errors": errors}
 
 
+_AST_EXCLUDED_DIRS = frozenset(
+    {".yani", ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".codegraph"}
+)
+
+
 def _scan_ast_references(workspace: Path, target_symbol: str, file_path: str) -> set[SymbolRef]:
+    rel_norm = file_path.replace("\\", "/").removeprefix("./").removesuffix(".py")
+    target_mod_dotted = rel_norm.replace("/", ".")
     target_stem = Path(file_path).stem
     refs: set[SymbolRef] = set()
     for py_file in sorted(workspace.rglob("*.py")):
-        if ".yani" in py_file.parts or ".git" in py_file.parts:
+        if any(part in _AST_EXCLUDED_DIRS for part in py_file.parts):
             continue
         rel = py_file.relative_to(workspace).as_posix()
         try:
@@ -220,9 +235,19 @@ def _scan_ast_references(workspace: Path, target_symbol: str, file_path: str) ->
 
         matched_lines: list[int] = []
         for node in ast.walk(tree):
-            if (
-                (isinstance(node, ast.ImportFrom) and node.module and target_stem in node.module)
-                or (isinstance(node, ast.Name) and node.id == target_symbol)
+            if isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                mod_hit = (
+                    mod == target_mod_dotted
+                    or mod.endswith(f".{target_mod_dotted}")
+                    or (target_mod_dotted == target_stem and mod == target_stem)
+                    or (getattr(node, "level", 0) > 0 and mod == target_stem)
+                )
+                name_hit = any(alias.name in {target_symbol, "*"} for alias in node.names)
+                if mod_hit and name_hit:
+                    matched_lines.append(getattr(node, "lineno", 1))
+            elif (
+                (isinstance(node, ast.Name) and node.id == target_symbol)
                 or (isinstance(node, ast.Attribute) and node.attr == target_symbol)
             ):
                 matched_lines.append(getattr(node, "lineno", 1))
@@ -232,10 +257,10 @@ def _scan_ast_references(workspace: Path, target_symbol: str, file_path: str) ->
     return refs
 
 
-def _load_max_union_symbols(workspace: Path) -> int:
-    toml_path = workspace / "policies" / "yani-safety.toml"
-    if not toml_path.is_file():
-        toml_path = Path(__file__).resolve().parent.parent / "policies" / "yani-safety.toml"
+def _load_max_union_symbols(workspace: Path | None = None) -> int:
+    """Load `blast_radius.max_union_symbols` strictly from engine-side policy SSOT."""
+    del workspace
+    toml_path = ENGINE_ROOT / "policies" / "yani-safety.toml"
     if toml_path.is_file():
         data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
         val = data.get("blast_radius", {}).get("max_union_symbols")
@@ -244,10 +269,16 @@ def _load_max_union_symbols(workspace: Path) -> int:
     return 20
 
 
+def _lsp_enabled_by_policy(repo_root: Path | None = None) -> bool:
+    """Read `mcp_language_server.enabled` strictly from engine-side policy SSOT."""
+    del repo_root
+    return McpPolicyGuard.from_repo(ENGINE_ROOT).is_server_enabled("mcp_language_server")
+
+
 async def _default_sandbox_audit(resolved_ws: Path, files: list[str] | None) -> list[GateResult]:
     """Run Plane-C gates inside the `yani-base:latest` container image offline."""
     gate_core = Path(__file__).resolve().parent / "core" / "_gate_core.py"
-    files_arg = json.dumps(files)
+    files_arg = "None" if files is None else repr(files)
     py_script = (
         "import json, sys; from pathlib import Path; "
         "sys.path.insert(0, '/tmp'); "
@@ -255,26 +286,39 @@ async def _default_sandbox_audit(resolved_ws: Path, files: list[str] | None) -> 
         f"res = gc.run_plane_c_gates(Path('/workspace'), files={files_arg}); "
         "print(json.dumps(gc.results_to_dicts(res)))"
     )
-    proc = await asyncio.to_thread(
-        subprocess.run,
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network=none",
-            "-v",
-            f"{resolved_ws}:/workspace:ro",
-            "-v",
-            f"{gate_core}:/tmp/_gate_core.py:ro",
-            "yani-base:latest",
-            "python3",
-            "-c",
-            py_script,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "-v",
+                f"{resolved_ws}:/workspace:ro",
+                "-v",
+                f"{gate_core}:/tmp/_gate_core.py:ro",
+                "yani-base:latest",
+                "python3",
+                "-c",
+                py_script,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        return [
+            GateResult(
+                gate="sandbox_audit",
+                status="failed",
+                blocking=True,
+                finding_count=1,
+                note="sandbox audit timed out",
+            )
+        ]
+
     if proc.returncode != 0 or not proc.stdout.strip():
         return [
             GateResult(
@@ -285,8 +329,19 @@ async def _default_sandbox_audit(resolved_ws: Path, files: list[str] | None) -> 
                 note=(proc.stderr or proc.stdout or "sandbox audit failed")[:120],
             )
         ]
-    raw_items = json.loads(proc.stdout.strip().splitlines()[-1])
-    return [GateResult(**item) for item in raw_items]
+    try:
+        raw_items = json.loads(proc.stdout.strip().splitlines()[-1])
+        return [GateResult(**item) for item in raw_items]
+    except (json.JSONDecodeError, TypeError, IndexError):
+        return [
+            GateResult(
+                gate="sandbox_audit",
+                status="failed",
+                blocking=True,
+                finding_count=1,
+                note="unparseable sandbox audit output",
+            )
+        ]
 
 
 class JournalAuditMiddleware(Middleware):
@@ -295,19 +350,30 @@ class JournalAuditMiddleware(Middleware):
     def __init__(self, workspace_allowlist: tuple[str, ...]) -> None:
         self.workspace_allowlist = workspace_allowlist
 
+    async def _safe_journal(self, resolved_ws: Path, tool_name: str, status: str) -> None:
+        try:
+            await append_workspace_journal_event(
+                resolved_ws,
+                {
+                    "event": "mcp_tool_call",
+                    "tool": tool_name,
+                    "status": status,
+                },
+            )
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            logger.warning("Workspace journal append failed for %s (%s): %s", tool_name, resolved_ws, exc)
+
     async def on_call_tool(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
         raw_args = getattr(context.message, "arguments", None) or {}
         raw_ws = raw_args.get("workspace") or raw_args.get("workspace_path") or ""
         resolved_ws = resolve_allowed_workspace(str(raw_ws), self.workspace_allowlist)
-        result = await call_next(context)
-        await append_workspace_journal_event(
-            resolved_ws,
-            {
-                "event": "mcp_tool_call",
-                "tool": getattr(context.message, "name", "unknown"),
-                "status": "ok",
-            },
-        )
+        tool_name = str(getattr(context.message, "name", "unknown"))
+        try:
+            result = await call_next(context)
+        except BaseException:
+            await self._safe_journal(resolved_ws, tool_name, "error")
+            raise
+        await self._safe_journal(resolved_ws, tool_name, "ok")
         return result
 
 
@@ -318,6 +384,7 @@ def create_mcp_server(
     header_provider: Callable[[], Mapping[str, str]] | None = None,
     sandbox_audit_runner: Callable[[Path, list[str] | None], Awaitable[list[GateResult]]] | None = None,
     mcp_sessions: dict[str, Any] | None = None,
+    lsp_enabled: bool | None = None,
 ) -> FastMCP:
     """Construct the `yani-mcp` FastMCP server with AuthzMiddleware and bounded facade tools."""
     server = FastMCP("yani-mcp")
@@ -327,6 +394,7 @@ def create_mcp_server(
             bearer_token=cfg.bearer_token,
             rpm_limit=cfg.rpm_limit,
             hourly_token_limit=cfg.hourly_token_limit,
+            authz_mode=cfg.authz_mode or "read_verify_only",
             quota_tracker=quota_tracker,
             header_provider=header_provider,
         )
@@ -335,6 +403,9 @@ def create_mcp_server(
 
     audit_runner = sandbox_audit_runner or _default_sandbox_audit
     sessions = mcp_sessions or {}
+
+    def _effective_lsp() -> bool:
+        return _lsp_enabled_by_policy(ENGINE_ROOT) if lsp_enabled is None else lsp_enabled
 
     @server.tool
     async def yani_blast_radius(
@@ -346,9 +417,16 @@ def create_mcp_server(
         """Compute bounded AST+LSP blast radius for a symbol."""
         ws = resolve_allowed_workspace(workspace, cfg.workspace_allowlist)
         _resolve_contained_path(ws, file_path)
-        max_union = _load_max_union_symbols(ws)
+        max_union = _load_max_union_symbols()
+        use_lsp = _effective_lsp()
 
-        if "codegraph" in sessions and "mcp_language_server" in sessions:
+        if use_lsp:
+            if not {"codegraph", "mcp_language_server"} <= sessions.keys():
+                raise ToolError("LSP/codegraph sessions unavailable (fail-closed)")
+            guard = McpPolicyGuard.from_repo(
+                ENGINE_ROOT,
+                evidence_dir=ws / ".yani" / "evidence",
+            )
             planner = WavePlanner(mcp_sessions=sessions, lsp_enabled=True)
             consensus = await planner.compute_consensus_blast_radius(
                 target_symbol,
@@ -357,18 +435,30 @@ def create_mcp_server(
                 max_union_symbols=max_union,
                 lsp_enabled=True,
                 repo_root=ws,
+                policy_guard=guard,
             )
             keys = sorted(ref.key() for ref in consensus.union_symbols)
             blocked = consensus.blocked
+            degraded = consensus.degraded_ast_only
+            lsp_used = not consensus.degraded_ast_only
         else:
+            logger.warning(
+                "yani_blast_radius running AST-only fallback (degraded=True, lsp_enabled=False) for %s:%s",
+                ws,
+                file_path,
+            )
             refs = await asyncio.to_thread(_scan_ast_references, ws, target_symbol, file_path)
             keys = sorted(ref.key() for ref in refs)
             blocked = len(keys) > max_union
+            degraded = True
+            lsp_used = False
 
         return _bounded_json(
             {
                 "ok": not blocked,
                 "blocked": blocked,
+                "degraded": degraded,
+                "lsp_used": lsp_used,
                 "count": len(keys),
                 "max_union": max_union,
                 "symbols": keys,
@@ -413,15 +503,22 @@ def create_mcp_server(
             command: str = "",
             target_file: str = "",
             new_content: str = "",
+            approve_diff: bool = True,
         ) -> str:
             """Execute gated workspace mutation through sandbox, Plane-C, diagnostics, and Diff-Gate."""
             ws = resolve_allowed_workspace(workspace, cfg.workspace_allowlist)
+            if len(new_content.encode("utf-8")) > cfg.max_new_content_bytes:
+                raise ToolError(
+                    f"Forbidden: new_content exceeds max_new_content_bytes ({cfg.max_new_content_bytes})"
+                )
+
             resolved_target: Path | None = None
             existed = False
             orig_bytes: bytes | None = None
             pre_sources: dict[str, str] = {}
             post_sources: dict[str, str] = {}
             staged_file: Path | None = None
+            use_lsp = _effective_lsp()
 
             if target_file:
                 resolved_target = _resolve_contained_path(ws, target_file)
@@ -429,18 +526,24 @@ def create_mcp_server(
                 if existed:
                     orig_bytes = resolved_target.read_bytes()
                     pre_sources[target_file] = orig_bytes.decode("utf-8", errors="replace")
-                tmp_dir = ws / ".yani" / "tmp"
-                tmp_dir.mkdir(parents=True, exist_ok=True)
-                staged_file = tmp_dir / (target_file.replace("/", "__") + ".tmp")
-                staged_file.write_text(new_content, encoding="utf-8")
-                resolved_target.parent.mkdir(parents=True, exist_ok=True)
-                resolved_target.write_text(new_content, encoding="utf-8")
+                key = encode_rollback_key(target_file)
+                staged_file = ws / ".yani" / "tmp" / f"{key}.tmp"
+                await asyncio.to_thread(
+                    _atomic_write_bytes_sync,
+                    staged_file,
+                    new_content.encode("utf-8"),
+                )
+                await asyncio.to_thread(
+                    _atomic_write_bytes_sync,
+                    resolved_target,
+                    new_content.encode("utf-8"),
+                )
                 post_sources[target_file] = new_content
 
             def _rollback_target() -> None:
                 if resolved_target is not None:
                     if existed and orig_bytes is not None:
-                        resolved_target.write_bytes(orig_bytes)
+                        _atomic_write_bytes_sync(resolved_target, orig_bytes)
                     elif not existed and resolved_target.exists():
                         resolved_target.unlink()
                 if staged_file is not None and staged_file.exists():
@@ -449,13 +552,7 @@ def create_mcp_server(
             try:
                 sandbox_out = ""
                 if command.strip():
-                    async with _CWD_EXEC_LOCK:
-                        prev_cwd = Path.cwd()
-                        os.chdir(ws)
-                        try:
-                            sandbox_out = await execute_bash(command)
-                        finally:
-                            os.chdir(prev_cwd)
+                    sandbox_out = await execute_bash(command, cwd=ws, network_none=True)
 
                 scoped_files = [target_file] if target_file else None
                 if cfg.audit_in_sandbox:
@@ -476,47 +573,84 @@ def create_mcp_server(
                         max_chars=MAX_FACADE_CHARS,
                     )
 
-                if resolved_target is not None and "mcp_language_server" in sessions:
-                    edited = {target_file}
-                    direct_deps, trans_deps = await asyncio.to_thread(
-                        _compute_import_dependents,
-                        edited,
-                        ws,
-                    )
-                    orch_stub = type("OrchStub", (), {"mcp_sessions": sessions})()
-                    has_diag_err, diag_digest = await run_scoped_diagnostics_sweep(
-                        orch_stub,
-                        edited_files=edited,
-                        direct_dependents=direct_deps,
-                        transitive_dependents=trans_deps,
-                        pre_sources=pre_sources,
-                        post_sources=post_sources,
-                        lsp_enabled=True,
-                    )
-                    if has_diag_err:
+                if resolved_target is not None:
+                    if use_lsp and "mcp_language_server" not in sessions:
                         _rollback_target()
+                        raise ToolError("LSP diagnostics session unavailable (fail-closed)")
+                    if "mcp_language_server" in sessions:
+                        edited = {target_file}
+                        direct_deps, trans_deps = await asyncio.to_thread(
+                            _compute_import_dependents,
+                            edited,
+                            ws,
+                        )
+                        ws_guard = McpPolicyGuard.from_repo(
+                            ENGINE_ROOT,
+                            evidence_dir=ws / ".yani" / "evidence",
+                        )
+                        orch_stub = type(
+                            "OrchStub",
+                            (),
+                            {
+                                "mcp_sessions": sessions,
+                                "repo_root": ws,
+                                "mcp_policy_guard": ws_guard,
+                            },
+                        )()
+                        has_diag_err, diag_digest = await run_scoped_diagnostics_sweep(
+                            orch_stub,
+                            edited_files=edited,
+                            direct_dependents=direct_deps,
+                            transitive_dependents=trans_deps,
+                            pre_sources=pre_sources,
+                            post_sources=post_sources,
+                            lsp_enabled=True,
+                            repo_root=ws,
+                        )
+                        if has_diag_err:
+                            _rollback_target()
+                            return _bounded_json(
+                                {"ok": False, "blocked": True, "stage": "diagnostics", "digest": diag_digest},
+                                max_chars=MAX_FACADE_CHARS,
+                            )
+
+                diff_summary = ""
+                if resolved_target is not None:
+                    _rollback_target()
+                    dg_res = await run_headless_diff_gate(
+                        ws,
+                        target_file,
+                        new_content,
+                        approved=approve_diff,
+                    )
+                    diff_summary = str(dg_res.get("diff", ""))
+                    if dg_res.get("blocked"):
                         return _bounded_json(
-                            {"ok": False, "blocked": True, "stage": "diagnostics", "digest": diag_digest},
+                            {
+                                "ok": False,
+                                "blocked": True,
+                                "stage": "diff_gate",
+                                "diff": diff_summary,
+                            },
                             max_chars=MAX_FACADE_CHARS,
                         )
-
-                if resolved_target is not None and existed and orig_bytes is not None:
-                    rb_dir = ws / ".yani" / "rollbacks" / "mcp"
-                    rb_dir.mkdir(parents=True, exist_ok=True)
-                    (rb_dir / target_file.replace("/", "__")).write_bytes(orig_bytes)
-                if staged_file is not None and staged_file.exists():
-                    staged_file.unlink()
+                elif not approve_diff:
+                    return _bounded_json(
+                        {"ok": False, "blocked": True, "stage": "diff_gate", "diff": ""},
+                        max_chars=MAX_FACADE_CHARS,
+                    )
 
                 return _bounded_json(
                     {
                         "ok": True,
                         "blocked": False,
                         "target_file": target_file,
+                        "diff": diff_summary[:300],
                         "sandbox_summary": sandbox_out[:200],
                     },
                     max_chars=MAX_FACADE_CHARS,
                 )
-            except Exception:
+            except BaseException:
                 _rollback_target()
                 raise
 
@@ -541,22 +675,25 @@ async def run_mcp_server_async(cfg: FastMcpServerConfig, *, repo_root: Path | No
         )
         sys.exit(1)
 
-    server = create_mcp_server(cfg)
-    if norm_transport == "stdio":
-        await server.run_stdio_async(show_banner=False)
-    elif norm_transport == "unix":
-        sock = bind_unix_socket(target)
-        try:
-            await server.run_http_async(transport="http", sockets=[sock], show_banner=False)
-        finally:
-            sock.close()
-    else:
-        await server.run_http_async(
-            transport=norm_transport,  # type: ignore[arg-type]
-            host=cfg.host,
-            port=cfg.port,
-            show_banner=False,
-        )
+    effective_root = repo_root or (Path(cfg.workspace_allowlist[0]) if cfg.workspace_allowlist else Path.cwd())
+    async with AsyncExitStack() as exit_stack:
+        sessions = await connect_plane_b_sessions(exit_stack, effective_root)
+        server = create_mcp_server(cfg, mcp_sessions=sessions)
+        if norm_transport == "stdio":
+            await server.run_stdio_async(show_banner=False)
+        elif norm_transport == "unix":
+            sock = bind_unix_socket(target)
+            try:
+                await server.run_http_async(transport="http", sockets=[sock], show_banner=False)
+            finally:
+                sock.close()
+        else:
+            await server.run_http_async(
+                transport=norm_transport,  # type: ignore[arg-type]
+                host=cfg.host,
+                port=cfg.port,
+                show_banner=False,
+            )
 
 
 def run_mcp_server(cfg: FastMcpServerConfig, *, repo_root: Path | None = None) -> None:
